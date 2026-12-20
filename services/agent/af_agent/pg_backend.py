@@ -1,0 +1,103 @@
+"""Postgres backend for the agent tools.
+
+Reads only the ``read.*`` views, connected as ``agent_ro``. The match scope is set per transaction
+through ``app.match_ids``, so even a bug in a query cannot reach another match. Each load runs
+with a short statement timeout. Data is fetched once per backend instance and cached, because one
+question runs several tools over the same match.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from af_agent.model import Event, Period
+from af_common.db import Database
+from af_common.hashing import stable_hash
+
+STATEMENT_TIMEOUT = "5s"
+
+
+class PgBackend:
+    def __init__(self, db: Database, match_id: uuid.UUID | str) -> None:
+        self.db, self.match_id = db, str(match_id)
+        self._ctx: dict[str, Any] | None = None
+        self._events: list[Event] | None = None
+        self._periods: list[Period] | None = None
+        self._state: dict[tuple[str, int], dict[str, Any]] | None = None
+        self._types: list[str] | None = None
+        self._version: int | None = None
+
+    def _q(self, sql: str, args: list | None = None) -> list[dict[str, Any]]:
+        with self.db.tx(self.match_id) as conn:
+            conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT}'")
+            return conn.execute(sql, args or []).fetchall()
+
+    def _context(self) -> dict[str, Any]:
+        if self._ctx is None:
+            rows = self._q("select sport, pitch_length_cm, pitch_width_cm, active_run_id "
+                           "from read.match_context where match_id = %s", [self.match_id])
+            if not rows:
+                raise LookupError("match is not visible in this scope")
+            self._ctx = rows[0]
+        return self._ctx
+
+    @property
+    def sport(self) -> str:
+        return self._context()["sport"]
+
+    @property
+    def pitch_length_cm(self) -> int:
+        return self._context()["pitch_length_cm"]
+
+    @property
+    def pitch_width_cm(self) -> int:
+        return self._context()["pitch_width_cm"]
+
+    def events(self) -> list[Event]:
+        if self._events is None:
+            self._events = [
+                Event(r["event_ref"], r["type_code"], r["t_ms"], r["team_side"], r["period_no"], r["outcome"],
+                      float(r["confidence"]), r["x_att_cm"], r["y_att_cm"], r["attrs"] or {})
+                for r in self._q("select event_ref, type_code, t_ms, team_side, period_no, outcome, confidence, "
+                                 "x_att_cm, y_att_cm, attrs from read.events_effective where match_id = %s "
+                                 "order by t_ms, event_ref", [self.match_id])]
+        return list(self._events)
+
+    def periods(self) -> list[Period]:
+        if self._periods is None:
+            self._periods = [Period(r["period_no"], r["t_start_ms"], r["t_end_ms"]) for r in self._q(
+                "select period_no, t_start_ms, t_end_ms from read.periods_effective where match_id = %s "
+                "order by period_no", [self.match_id])]
+        return list(self._periods)
+
+    def event_types(self) -> list[str]:
+        if self._types is None:
+            self._types = [r["code"] for r in self._q(
+                "select code from read.sport_event_types where sport = %s order by code", [self.sport])]
+        return list(self._types)
+
+    def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]:
+        rows = self._q("select name, scope, team_side, track_id, period_no, value, unit, n_samples, ci_low, ci_high "
+                       "from read.metrics_effective where match_id = %s and name = %s "
+                       "order by scope, team_side, track_id limit 200", [self.match_id, name])
+        return [r for r in rows if (scope is None or r["scope"] == scope)
+                and (team_side is None or r["team_side"] == team_side)]
+
+    def team_state(self, team_side: str, t_ms: int) -> dict[str, Any] | None:
+        if self._state is None:
+            self._state = {(r["team_side"], r["t_ms"]): r for r in self._q(
+                "select team_side, t_ms, centroid_x_cm, centroid_y_cm, def_line_cm, width_cm, depth_cm, "
+                "hull_area_cm2, n_tracked, possession_side from read.team_state where match_id = %s",
+                [self.match_id])}
+        return self._state.get((team_side, (t_ms // 1000) * 1000))
+
+    def correction_version(self) -> int:
+        """Changes whenever the active run or any effective event changes, without reading core.*."""
+        if self._version is None:
+            agg = self._q("select count(*) as n, coalesce(sum(t_ms), 0) as t, "
+                          "coalesce(sum(case when is_corrected then 1 else 0 end), 0) as c "
+                          "from read.events_effective where match_id = %s", [self.match_id])[0]
+            self._version = int(stable_hash([str(self._context()["active_run_id"]), int(agg["n"]),
+                                             int(agg["t"]), int(agg["c"])])[:12], 16)
+        return self._version
