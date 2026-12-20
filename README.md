@@ -23,6 +23,7 @@ AF_TEST_PG_DSN="host=127.0.0.1 port=5432 user=postgres dbname=postgres" pytest t
 ```
 `AF_TEST_PG_DSN` is a superuser of a test Postgres 15+ cluster. The test creates a fresh database, applies the
 migrations, and connects as each role (`api_rw`, `pipeline_rw`, `agent_ro`, …). API tests use moto for S3.
+CI (`.github/workflows/ci.yml`) runs the whole suite against a Postgres service container on every push; failed tests show up as annotations.
 
 ## Run
 ```bash
