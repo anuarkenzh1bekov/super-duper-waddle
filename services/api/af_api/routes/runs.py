@@ -158,8 +158,9 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
     last_id = int(raw) if raw and raw.isdigit() else None
 
     def check_and_snapshot():
-        with db.tx(p.scope) as conn:
+        with db.tx() as conn:
             # единый срез: статус и максимальный id события читаются в одной транзакции
+            # (SET TRANSACTION допустим только первым оператором, поэтому без set_config области)
             conn.execute("set transaction isolation level repeatable read")
             run = _run_or_404(conn, p, run_id)
             mx = conn.execute("select coalesce(max(id),0) as m from perception.run_event where run_id=%s",
