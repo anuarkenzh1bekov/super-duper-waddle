@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     mock_stages: bool = True  # no models yet: placeholder stages
 
     pipeline_version: str = "dev"
+
+    # --- agent ---
+    anthropic_api_key: SecretStr = SecretStr("")  # lives only in the agent container, never logged
+    agent_llm_model: str = "claude-sonnet-5-5"
+    agent_llm_max_tokens: int = 1024
+    agent_llm_timeout_seconds: float = 30.0
+    agent_service_token_hash: str = ""  # sha256 hex of the token the api sends to the agent
 
 
 @lru_cache

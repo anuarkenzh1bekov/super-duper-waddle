@@ -23,6 +23,10 @@ MAX_EXTRA_STEPS = 6
 EXTRA_TOOLS = {"describe_data", "aggregate", "list_events", "state_at_events", "get_metric", "to_clips"}
 
 
+class LLMError(Exception):
+    """The provider failed (network, quota, bad response). Carries no vendor details."""
+
+
 class LLMProvider(Protocol):
     def complete(self, system: str, user: str) -> str:
         """Return the model's raw text. Implementations hide the vendor SDK."""
@@ -75,6 +79,15 @@ TEXT_SYSTEM = (
 )
 
 
+def _strip_fences(raw: str) -> str:
+    """Models often wrap JSON in a markdown code fence; accept that."""
+    t = raw.strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[1] if "\n" in t else ""
+        t = t.rsplit("```", 1)[0]
+    return t.strip()
+
+
 def _run_step(tb: ToolBox, step: Step):
     if step.tool not in EXTRA_TOOLS:
         raise ToolError("unknown_tool", {"tool": step.tool, "known": sorted(EXTRA_TOOLS)})
@@ -119,7 +132,7 @@ class Agent:
             calls[0] += 1
             raw = self.llm.complete(PLAN_SYSTEM, prompt + (f"\nprevious_error: {last_err}" if last_err else ""))
             try:
-                return Plan.model_validate_json(raw)
+                return Plan.model_validate_json(_strip_fences(raw))
             except ValidationError as e:
                 last_err = "; ".join(f"{'.'.join(map(str, x['loc']))}:{x['type']}" for x in e.errors())[:300]
         raise ToolError("plan_invalid", {"detail": last_err})
@@ -146,13 +159,20 @@ class Agent:
                 _run_step(tb, step)
         except ToolError as e:
             return Answer("error", error=e.as_dict() | {"code": e.code}, llm_calls=calls[0])
+        except LLMError:
+            return Answer("error", error={"code": "llm_unavailable"}, llm_calls=calls[0])
 
         results = {rid: r.as_dict() for rid, r in tb.results.items()}
         ans = Answer("answered", kind=plan.kind, assumptions=[a.model_dump() for a in plan.assumptions],
                      results=results)
         if main is not None:
             ans.verdict, ans.reason = main.data["verdict"], main.data["reason"]  # decided by code only
-        ans.text, ans.text_source = self._text(question, plan, main, results, calls)
+        try:
+            ans.text, ans.text_source = self._text(question, plan, main, results, calls)
+        except LLMError:  # the numbers are already computed; answer with the template instead of failing
+            main_id = main.result_id if main else None
+            ans.text = render(fallback_text(plan.kind, main_id, main.as_dict() if main else None), results)
+            ans.text_source = "template"
         ans.llm_calls = calls[0]
         return ans
 

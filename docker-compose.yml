@@ -109,6 +109,15 @@ services:
     environment: *pipeline-env
     depends_on: {migrate: {condition: service_completed_successfully}}
 
+  agent:
+    <<: *app
+    command: [uvicorn, af_agent.main:create, --factory, --host, 0.0.0.0, --port, "8100"]
+    environment:
+      AF_DATABASE_URL: postgresql://agent_ro:${AF_DB_PASSWORD_AGENT_RO}@postgres:5432/actionflow
+      AF_ANTHROPIC_API_KEY: ${AF_ANTHROPIC_API_KEY:-}
+      AF_AGENT_SERVICE_TOKEN_HASH: ${AF_AGENT_SERVICE_TOKEN_HASH:-}
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
   caddy:
     image: caddy:2
     restart: unless-stopped
