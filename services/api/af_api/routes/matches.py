@@ -50,7 +50,7 @@ class MatchIn(BaseModel):
 
 
 def get_match_or_404(conn, p: Principal, match_id: uuid.UUID):
-    """Чужой матч неотличим от несуществующего (нет утечки существования)."""
+    """A foreign match looks the same as a missing one (no existence leak)."""
     if not p.can_access(match_id):
         raise ApiError(ErrorCode.NOT_FOUND)
     row = conn.execute("select * from core.match where id=%s", [match_id]).fetchone()

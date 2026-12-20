@@ -21,7 +21,7 @@ def test_tokens():
     assert verify_token(t, h)
     assert not verify_token(t + "x", h)
     assert not verify_token("", h)
-    assert not verify_token(t, "")  # пустой хеш никогда не совпадает
+    assert not verify_token(t, "")  # an empty hash never matches
 
 
 def test_ids_unique_and_time_ordered_enough():

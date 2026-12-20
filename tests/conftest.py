@@ -1,6 +1,6 @@
-"""Общие фикстуры. Тесты с реальной БД включаются переменной AF_TEST_PG_DSN
-(DSN суперпользователя тестового кластера Postgres 15+, например
-``host=127.0.0.1 port=54329 user=postgres dbname=postgres``); без неё они пропускаются."""
+"""Shared fixtures. Tests that need a real DB are enabled by the AF_TEST_PG_DSN variable
+(superuser DSN of a test Postgres 15+ cluster, for example
+``host=127.0.0.1 port=54329 user=postgres dbname=postgres``); without it they are skipped."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(scope="session")
 def pg():
-    """Свежая БД с применёнными миграциями; возвращает функцию role -> DSN."""
+    """Fresh DB with migrations applied. Returns a function role -> DSN."""
     import psycopg
     from psycopg import sql
 

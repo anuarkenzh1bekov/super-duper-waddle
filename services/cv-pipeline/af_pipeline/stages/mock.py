@@ -1,9 +1,9 @@
-"""Mock-стадии: связные синтетические данные вместо ML-моделей.
+"""Mock stages: coherent synthetic data instead of ML models.
 
-Все стадии детерминированы (seed из конфигурации прогона), читают артефакты предыдущих стадий и
-пишут настоящие строки в ``perception.*``: поэтому всё остальное (views, API, агент) можно
-разрабатывать и тестировать до появления моделей. Артефакты пока JSON (в реальных стадиях
-плотные таблицы пойдут в Parquet; контракт «имя файла → содержимое» не изменится).
+All stages are deterministic (seed from the run config), read the artifacts of earlier stages and
+write real rows into ``perception.*``, so everything else (views, API, agent) can be
+developed and tested before the models exist. Artifacts are JSON for now (real stages
+will use Parquet for dense tables; the "file name -> content" contract will not change).
 """
 
 from __future__ import annotations
@@ -139,7 +139,7 @@ class Calibrate(StageImpl):
 
 # ----------------------------------------------------------------------------- detect
 class Detect(StageImpl):
-    """Режется на куски по ``chunk_ms``: каждый кусок — чекпоинт и запись в ``stage_chunk``."""
+    """Splits into chunks of ``chunk_ms``: each chunk is a checkpoint and a row in ``stage_chunk``."""
 
     name = "detect"
     config_keys = ("chunk_ms", "analysis_fps", "mock.seed")
@@ -166,7 +166,7 @@ class Detect(StageImpl):
         return StageResult(files=files, quality={"chunks": n})
 
     def build_db_ops(self, run, match, files) -> DbOps | None:
-        # stage_run_id неизвестен при воспроизведении из кэша: подставляется раннером
+        # stage_run_id is unknown when replaying from cache: the runner fills it in
         chunks = [(name, json.loads(data)) for name, data in sorted(files.items()) if name.startswith("chunk_")]
 
         def ops(conn: psycopg.Connection) -> None:
@@ -357,7 +357,7 @@ class Events(StageImpl):
         rng = _rng(ctx, "events")
         L, W = ctx.match["pitch_length_cm"], ctx.match["pitch_width_cm"]
         by_team = {s: [t["track_id"] for t in tracks if t["team_side"] == s] for s in ("A", "B")}
-        n = max(10, d // 1000 // 20)  # одно событие примерно раз в 20 секунд
+        n = max(10, d // 1000 // 20)  # roughly one event every 20 seconds
         times = sorted(rng.randint(0, d - 1) for _ in range(n))
         events = []
         for seq, t in enumerate(times, start=1):
@@ -528,7 +528,7 @@ class Clips(StageImpl):
 
 # ----------------------------------------------------------------------------- viewer_chunks
 class ViewerChunks(StageImpl):
-    """2D-схема: куски по 30 с с шагом 10 Гц (в реальной стадии пишутся потоково)."""
+    """2D schema: 30 s chunks at 10 Hz (a real stage writes them as a stream)."""
 
     name = "viewer_chunks"
     config_keys = ("mock.seed",)

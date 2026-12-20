@@ -1,4 +1,4 @@
-"""Принципал (кто делает запрос), серверные сессии, CSRF."""
+"""Principal (who makes the request), server-side sessions, CSRF."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class Principal:
 
     @property
     def scope(self) -> str:
-        """Значение app.match_ids для read.*: '*' только у администратора."""
+        """Value of app.match_ids for read.*: '*' only for the admin."""
         return "*" if self.is_admin else str(self.match_id)
 
 
@@ -99,7 +99,7 @@ def admin_only(request: Request) -> Principal:
 
 
 def csrf_ok(request: Request) -> bool:
-    """Небезопасные методы без Bearer требуют свой заголовок (вместе с SameSite=Strict и JSON)."""
+    """Unsafe methods without a Bearer token must send their own header (together with SameSite=Strict and JSON)."""
     if request.method in SAFE_METHODS:
         return True
     if request.headers.get("authorization", "").lower().startswith("bearer "):

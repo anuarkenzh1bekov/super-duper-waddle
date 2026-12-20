@@ -1,4 +1,4 @@
-"""Движок пайплайна на реальной БД и mock-стадиях (без Celery и без S3)."""
+"""Pipeline engine on a real DB and mock stages (no Celery, no S3)."""
 
 import psycopg
 import pytest
@@ -40,7 +40,7 @@ def test_mock_run_succeeds_and_activates(pg, eng):
     assert n_events >= 10
     assert q1(eng, "select count(*) n from perception.team_state where run_id=%s", [rid])["n"] == 2 * 600
     assert q1(eng, "select count(*) n from perception.track where run_id=%s", [rid])["n"] == 23
-    # событие ссылается на существующий трек (составной FK) и участники записаны
+    # the event references an existing track (composite FK) and participants are recorded
     assert q1(eng, "select count(*) n from perception.event_participant p join perception.event e on e.id=p.event_id"
                    " where e.run_id=%s", [rid])["n"] > 0
     kinds = {r["kind"] for r in qa(eng, "select distinct kind from perception.run_event where run_id=%s", [rid])}
@@ -72,10 +72,10 @@ def test_views_see_active_run_and_apply_corrections(pg, eng):
         assert edited == (4242, 1.0, "manual", True)
         added = c.execute("select event_ref, source, confidence from read.events_effective where t_ms=5").fetchone()
         assert added[0].startswith("c:") and added[1:] == ("manual", 1.0)
-        # откат правки возвращает исходное событие
+        # reverting an edit restores the original event
         c.execute("update core.correction set reverted_at=now() where target_id=%s and action='delete'", [ev[0][0]])
         assert c.execute("select count(*) from read.events_effective where event_id=%s", [ev[0][0]]).fetchone()[0] == 1
-        # unmatched-правка не применяется
+        # an unmatched edit is not applied
         c.execute("update core.correction set match_status='unmatched' where action='add'")
         assert c.execute("select count(*) from read.events_effective where t_ms=5").fetchone()[0] == 0
 
@@ -107,12 +107,12 @@ def test_second_run_is_served_from_cache_and_not_activated(pg, eng):
         h1 = {r["stage"]: r["output_hash"] for r in conn.execute(
             "select stage, output_hash from perception.stage_run where run_id=%s", [r1])}
     assert all(r["cached"] for r in rows) and all(r["output_hash"] == h1[r["stage"]] for r in rows)
-    # записи БД воспроизведены из артефактов
+    # DB records are rebuilt from artifacts
     n1 = q1(eng, "select count(*) n from perception.event where run_id=%s", [r1])["n"]
     assert q1(eng, "select count(*) n from perception.event where run_id=%s", [r2])["n"] == n1
     assert q1(eng, "select count(*) n from perception.stage_chunk c join perception.stage_run s on s.id=c.stage_run_id"
                    " where s.run_id=%s", [r2])["n"] > 0
-    # первый прогон остаётся активным; второй активируется вручную
+    # the first run stays active; the second one is activated manually
     assert q1(eng, "select run_id from perception.active_run where match_id=%s", [mid])["run_id"] == r1
     with psycopg.connect(pg("api_rw"), autocommit=True) as c:
         c.execute("select perception.activate_run(%s,%s,'manual')", [mid, r2])
@@ -128,8 +128,8 @@ def test_changing_relevant_config_recomputes_only_affected_stages(pg, eng):
     cached = {r["stage"]: r["c"] for r in qa(
         eng, "select stage, reused_from is not null as c from perception.stage_run where run_id=%s", [r2])}
     assert cached["probe"] and cached["proxy"] and cached["calibrate"]
-    assert not cached["detect"]  # chunk_ms изменился
-    assert not cached["track"]  # новый хеш detect → пересчёт ниже по графу
+    assert not cached["detect"]  # chunk_ms changed
+    assert not cached["track"]  # new detect hash, recompute downstream
 
 
 def test_calibration_waits_while_detect_proceeds_then_resumes(pg, eng):
@@ -177,26 +177,26 @@ def test_killed_worker_is_requeued_and_zombie_cannot_commit(pg, eng):
     claimed = eng.runner._claim(str(sr_id))
     sr, attempt = claimed
     assert attempt == 1 and stage_statuses(eng, rid)["probe"] == "running"
-    # воркер «умер»: heartbeat устарел
+    # the worker "died": its heartbeat is stale
     with eng.db.tx() as conn:
         conn.execute("update perception.stage_run set heartbeat_at = now() - interval '1 hour' where id=%s", [sr_id])
     assert sweep(eng.db, eng.settings)["requeued_running"] == 1
     assert stage_statuses(eng, rid)["probe"] == "pending"
-    assert drive(eng, rid) == "succeeded"  # новый воркер доделал
+    assert drive(eng, rid) == "succeeded"  # the new worker finished the job
     assert q1(eng, "select attempt from perception.stage_run where id=%s", [sr_id])["attempt"] == 2
-    # зомби просыпается и пытается зафиксировать результат своей (устаревшей) попытки
+    # the zombie wakes up and tries to commit the result of its stale attempt
     from types import SimpleNamespace
     ctx = SimpleNamespace(run={"id": rid}, match={})
     with pytest.raises(Fenced):
         eng.runner._finish(sr, 1, eng.runner.impls["probe"], ctx, StageResult(files={"probe.json": b"{}"}))
     assert q1(eng, "select count(*) n from perception.run_event where run_id=%s and kind='stage.finished'"
-                   " and stage='probe'", [rid])["n"] == 1  # не было двойного успеха
+                   " and stage='probe'", [rid])["n"] == 1  # no double success
 
 
 def test_lost_queue_message_is_recovered(pg, eng):
     mid = seed_match(pg)
     rid = new_run(eng, mid)
-    eng.disp.tick()  # стадия queued, сообщение «потеряно»
+    eng.disp.tick()  # stage is queued, message is "lost"
     assert stage_statuses(eng, rid)["probe"] == "queued"
     with eng.db.tx() as conn:
         conn.execute("update perception.stage_run set queued_at = now() - interval '1 hour' where run_id=%s", [rid])

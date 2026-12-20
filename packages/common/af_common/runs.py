@@ -1,7 +1,7 @@
-"""Создание прогона: общий код для api (ручной запуск) и пайплайна (автозапуск после валидации).
+"""Run creation: shared code for api (manual start) and the pipeline (auto start after validation).
 
-Прогон создаёт только SQL-функция ``perception.create_run`` (SECURITY DEFINER): она проверяет, что
-у матча есть готовое видео и не слишком много активных прогонов, и заводит строки стадий.
+Only the SQL function ``perception.create_run`` (SECURITY DEFINER) creates a run: it checks that
+the match has a ready video and not too many active runs, and creates the stage rows.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from af_common.hashing import stable_hash
 from af_common.ids import new_id
 from af_contracts import STAGES, queue_of
 
-# SQLSTATE функций-«ворот» → код ошибки API (см. комментарий в 0004_functions_grants.sql)
+# SQLSTATE of the gate functions -> API error code (see the comment in 0004_functions_grants.sql)
 GATE_ERRORS = {
     "AF001": "not_found",
     "AF002": "match_not_ready",
@@ -32,7 +32,7 @@ def gate_error_code(exc: BaseException) -> str | None:
 
 
 def source_fingerprint(conn: psycopg.Connection, match_id: uuid.UUID | str) -> dict[str, Any]:
-    """Идентичность исходного видео для ключей кэша: без привязки к id загрузки."""
+    """Identity of the source video for cache keys: not tied to the upload id."""
     rows = conn.execute(
         "select seq_no, size_bytes, coalesce(sha256, etag, '') as ident "
         "from core.video_asset where match_id = %s and status = 'ready' order by seq_no",

@@ -43,9 +43,9 @@ def test_cache_key_stable_and_selective():
     changed = cfg()
     changed["chunk_ms"] = 60000
     assert k != compute_cache_key(d, changed, {"probe": "h"}, {})
-    # events не зависит от chunk_ms: пересчёта не будет
+    # events do not depend on chunk_ms, so nothing is recomputed
     e = Events()
     assert compute_cache_key(e, cfg(), {"game_state": "h"}, {}) == compute_cache_key(
         e, changed, {"game_state": "h"}, {})
-    # внешний вход (ручная калибровка) меняет ключ
+    # external input (manual calibration) changes the key
     assert k != compute_cache_key(d, cfg(), {"probe": "h"}, {"manual": [1, "x"]})

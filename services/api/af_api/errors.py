@@ -1,4 +1,4 @@
-"""Ошибки API в формате problem+json: только ``code`` и ``params``, без локализованного текста."""
+"""API errors in problem+json format: only ``code`` and ``params``, no localized text."""
 
 from __future__ import annotations
 

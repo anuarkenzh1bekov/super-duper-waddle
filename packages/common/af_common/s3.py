@@ -1,5 +1,5 @@
-"""Обёртка над S3 (MinIO). Загрузка видео идёт напрямую из браузера по presigned multipart,
-всё остальное (артефакты, клипы) читают и пишут сервисы."""
+"""S3 wrapper (MinIO). Video uploads go straight from the browser via presigned multipart,
+everything else (artifacts, clips) is read and written by the services."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class S3Client:
             config=cfg,
         )
         self._c = boto3.client("s3", endpoint_url=settings.s3_endpoint_url, **common)
-        # presigned-ссылки должны указывать на адрес, доступный клиенту
+        # presigned URLs must point at an address the client can reach
         self._presign = boto3.client(
             "s3",
             endpoint_url=settings.s3_presign_endpoint_url or settings.s3_endpoint_url,
@@ -35,7 +35,7 @@ class S3Client:
         )
         self.presign_ttl = settings.presign_ttl_seconds
 
-    # --- бакет ---
+    # --- bucket ---
     def ensure_bucket(self) -> None:
         try:
             self._c.head_bucket(Bucket=self.bucket)
@@ -91,7 +91,7 @@ class S3Client:
         except ClientError:
             pass
 
-    # --- объекты ---
+    # --- objects ---
     def head(self, key: str) -> dict[str, Any] | None:
         try:
             r = self._c.head_object(Bucket=self.bucket, Key=key)
@@ -132,7 +132,7 @@ class S3Client:
             token = r["NextContinuationToken"]
 
     def delete_prefix(self, prefix: str) -> int:
-        """Удалить все объекты с префиксом. Префикс обязан быть непустым и заканчиваться на '/'."""
+        """Delete all objects under a prefix. The prefix must be non-empty and end with '/'."""
         if not prefix or not prefix.endswith("/"):
             raise ValueError("prefix must be non-empty and end with '/'")
         keys = self.list_keys(prefix)

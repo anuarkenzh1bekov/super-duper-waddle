@@ -1,4 +1,4 @@
-"""Матрица прав: каждый тест подключается ИМЕННО под проверяемой ролью."""
+"""Permission matrix: each test connects AS the role it checks."""
 
 import psycopg
 import pytest
@@ -22,7 +22,7 @@ def test_api_cannot_delete_match_directly(pg):
     mid = seed_match(pg)
     with conn(pg, "api_rw") as c:
         denied(c, "delete from core.match where id=%s", [mid])
-        c.execute("select core.delete_match(%s, 'test')", [mid])  # а через функцию можно
+        c.execute("select core.delete_match(%s, 'test')", [mid])  # calling it through the function is allowed
         assert c.execute("select count(*) from core.match where id=%s", [mid]).fetchone()[0] == 0
 
 
@@ -59,17 +59,17 @@ def test_agent_sees_nothing_without_scope_and_only_listed_matches(pg):
     a, b = seed_match(pg), seed_match(pg)
     with conn(pg, "agent_ro") as c:
         q = "select match_id from read.match_context"
-        assert c.execute(q).fetchall() == []  # по умолчанию ничего
+        assert c.execute(q).fetchall() == []  # nothing by default
         with c.transaction():
             c.execute("select set_config('app.match_ids', %s, true)", [str(a)])
             assert {r[0] for r in c.execute(q).fetchall()} == {a}
         with c.transaction():
             c.execute("select set_config('app.match_ids', %s, true)", [f"{a},{b}"])
             assert {r[0] for r in c.execute(q).fetchall()} == {a, b}
-        assert c.execute(q).fetchall() == []  # настройка действовала только внутри транзакции
+        assert c.execute(q).fetchall() == []  # the setting applied only inside the transaction
         with c.transaction():
             c.execute("select set_config('app.match_ids', '*', true)")
-            assert c.execute(q).fetchall() == []  # подстановочный знак для агента не работает
+            assert c.execute(q).fetchall() == []  # the wildcard does not work for the agent
         with c.transaction():
             c.execute("select set_config('app.match_ids', '', true)")
             assert c.execute(q).fetchall() == []

@@ -1,8 +1,8 @@
-"""Граф стадий пайплайна: единственный источник правды о зависимостях и очередях.
+"""Pipeline stage graph: the single source of truth for dependencies and queues.
 
-Граф намеренно не линейный: ``calibrate`` и ``detect`` стартуют сразу после ``probe``,
-поэтому ожидание ручной калибровки блокирует только зависимые стадии (``game_state`` и далее),
-а GPU продолжает ``detect``.
+The graph is intentionally not linear: ``calibrate`` and ``detect`` start right after ``probe``,
+so waiting for manual calibration blocks only dependent stages (``game_state`` and onward),
+while the GPU keeps running ``detect``.
 """
 
 from __future__ import annotations
@@ -17,9 +17,9 @@ class Queue(StrEnum):
 
 
 class StageStatus(StrEnum):
-    PENDING = "pending"  # создана, ждёт зависимости
-    QUEUED = "queued"  # диспетчер отправил в очередь
-    RUNNING = "running"  # воркер взял в работу (есть heartbeat)
+    PENDING = "pending"  # created, waiting for dependencies
+    QUEUED = "queued"  # dispatcher sent it to the queue
+    RUNNING = "running"  # worker picked it up (has a heartbeat)
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     WAITING_FOR_INPUT = "waiting_for_input"
@@ -36,7 +36,7 @@ class RunStatus(StrEnum):
 
 
 class Gate(StrEnum):
-    """Результат ворот качества стадии."""
+    """Result of a stage quality gate."""
 
     OK = "ok"
     WARNING = "warning"
@@ -72,7 +72,7 @@ _DEFS = (
 STAGE_DEFS: dict[str, StageDef] = {d.name: d for d in _DEFS}
 STAGES: tuple[str, ...] = tuple(d.name for d in _DEFS)
 
-# Стадии, чьё изменение входов тянет за собой пересчёт (для документации и тестов).
+# Stages whose input changes cascade into recomputation (for docs and tests).
 FINAL_STAGE = "finalize"
 
 
@@ -85,7 +85,7 @@ def queue_of(stage: str) -> Queue:
 
 
 def downstream_of(stage: str) -> set[str]:
-    """Все стадии, транзитивно зависящие от ``stage`` (без неё самой)."""
+    """All stages transitively depending on ``stage`` (excluding itself)."""
     result: set[str] = set()
     frontier = {stage}
     while frontier:
@@ -96,7 +96,7 @@ def downstream_of(stage: str) -> set[str]:
 
 
 def ready_stages(statuses: dict[str, str]) -> list[str]:
-    """Стадии в статусе ``pending``, у которых все зависимости ``succeeded``."""
+    """Stages in ``pending`` status whose dependencies are all ``succeeded``."""
     ready = []
     for d in _DEFS:
         if statuses.get(d.name) != StageStatus.PENDING:
@@ -107,9 +107,9 @@ def ready_stages(statuses: dict[str, str]) -> list[str]:
 
 
 def validate_graph() -> None:
-    """Проверка при импорте тестами: нет неизвестных зависимостей и циклов."""
+    """Import-time check for tests: no unknown dependencies or cycles."""
     seen: set[str] = set()
-    for d in _DEFS:  # _DEFS уже в топологическом порядке
+    for d in _DEFS:  # _DEFS is already in topological order
         missing = [dep for dep in d.deps if dep not in seen]
         if missing:
             raise ValueError(f"stage {d.name}: dependencies {missing} defined later or unknown")

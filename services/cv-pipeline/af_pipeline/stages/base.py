@@ -1,4 +1,4 @@
-"""Базовые типы стадий: контекст, результат, ошибки и интерфейс реализации стадии."""
+"""Base stage types: context, result, errors and the stage implementation interface."""
 
 from __future__ import annotations
 
@@ -22,11 +22,11 @@ DbOps = Callable[[psycopg.Connection], None]
 
 
 class PermanentStageError(Exception):
-    """Ошибка без смысла в повторе (битые входные данные и т. п.): стадия сразу failed."""
+    """Error that a retry cannot fix (broken input data, etc.): the stage fails immediately."""
 
 
 class Fenced(Exception):
-    """Попытка устарела (стадию забрал сторож или прогон отменён): результат отбрасывается."""
+    """Attempt is stale (the watchdog took the stage or the run was cancelled): the result is discarded."""
 
 
 @dataclass
@@ -78,7 +78,7 @@ class StageContext:
         self._progress_cb = progress_cb
         self._upstream_cache: dict[str, StageInput] = dict(deps)
 
-    # --- служебное ---
+    # --- internal ---
     @property
     def run_id(self) -> str:
         return str(self.run["id"])
@@ -99,10 +99,10 @@ class StageContext:
         if self._progress_cb:
             self._progress_cb(max(0.0, min(1.0, fraction)))
 
-    # --- чтение артефактов вышестоящих стадий ---
+    # --- reading artifacts of upstream stages ---
     def upstream(self, stage: str) -> StageInput:
-        """Артефакты любой успешно завершённой стадии этого прогона (транзитивные зависимости
-        покрываются хешами прямых зависимостей в ключе кэша)."""
+        """Artifacts of any successfully finished stage of this run (transitive dependencies
+        are covered by the direct-dependency hashes in the cache key)."""
         if stage not in self._upstream_cache:
             with self.db.tx() as conn:
                 row = conn.execute(
@@ -133,16 +133,16 @@ class StageContext:
 class StageImpl(ABC):
     name: str
     version: str = "mock-1"
-    #: ключи эффективной конфигурации, влияющие на результат (попадают в ключ кэша)
+    #: config keys that affect the result (they go into the cache key)
     config_keys: tuple[str, ...] = ()
-    #: пишет ли стадия в БД (тогда при попадании в кэш строки нужно воссоздать из артефактов)
+    #: whether the stage writes to the DB (if so, the rows must be rebuilt from artifacts on a cache hit)
     db_outputs: bool = False
 
     def config_fingerprint(self, config: Mapping[str, Any]) -> dict[str, Any]:
         return {k: get_path(dict(config), k) for k in self.config_keys}
 
     def external_inputs(self, conn: psycopg.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
-        """Входы вне артефактов (например, ручная калибровка пользователя) для ключа кэша."""
+        """Inputs outside the artifacts (for example, manual calibration by the user) for the cache key."""
         return {}
 
     @abstractmethod
@@ -151,11 +151,11 @@ class StageImpl(ABC):
     def build_db_ops(
         self, run: Mapping[str, Any], match: Mapping[str, Any], files: Mapping[str, bytes]
     ) -> DbOps | None:
-        """Записи в БД, выводимые *только* из файлов артефакта (поэтому при попадании в кэш
-        их можно воспроизвести без пересчёта)."""
+        """DB rows derived *only* from artifact files (so they can be replayed on a cache hit
+        without recalculation)."""
         return None
 
-    # --- помощник для тестов: имитация сбоя ---
+    # --- test helper: simulated failure ---
     def maybe_fail(self, ctx: StageContext) -> None:
         spec = ctx.cfg("mock.fail")
         if spec and spec.get("stage") == self.name and ctx.attempt <= int(spec.get("times", 1)):

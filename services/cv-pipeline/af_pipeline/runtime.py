@@ -1,4 +1,4 @@
-"""Сборка зависимостей пайплайна (БД, хранилище, реализации стадий) из настроек."""
+"""Builds pipeline dependencies (DB, storage, stage implementations) from settings."""
 
 from __future__ import annotations
 

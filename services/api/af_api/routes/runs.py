@@ -159,8 +159,8 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
 
     def check_and_snapshot():
         with db.tx() as conn:
-            # единый срез: статус и максимальный id события читаются в одной транзакции
-            # (SET TRANSACTION допустим только первым оператором, поэтому без set_config области)
+            # one consistent snapshot: status and max event id are read in one transaction
+            # (SET TRANSACTION is only allowed as the first statement, so no set_config scope here)
             conn.execute("set transaction isolation level repeatable read")
             run = _run_or_404(conn, p, run_id)
             mx = conn.execute("select coalesce(max(id),0) as m from perception.run_event where run_id=%s",
@@ -173,7 +173,7 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
                 "select id, kind, stage, payload, at from perception.run_event where run_id=%s and id > %s"
                 " order by id limit 200", [run_id, after]).fetchall()
 
-    snap = await asyncio.to_thread(check_and_snapshot)  # 404 до начала стрима
+    snap = await asyncio.to_thread(check_and_snapshot)  # 404 before the stream starts
     terminal_status = snap["run"]["status"] in ("succeeded", "failed", "canceled")
 
     async def gen():

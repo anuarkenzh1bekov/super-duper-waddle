@@ -1,8 +1,8 @@
-"""Диспетчер: двигает прогоны по графу стадий.
+"""Dispatcher: moves runs through the stage graph.
 
-Не зависит от Celery: ``enqueue(stage_run_id, queue)`` передаётся снаружи (в тестах — прямой вызов
-раннера). Каждый прогон обрабатывается в одной транзакции под блокировкой строки run
-(``for update skip locked``), поэтому несколько экземпляров диспетчера не мешают друг другу.
+Does not depend on Celery: ``enqueue(stage_run_id, queue)`` is passed in from outside (in tests it is a direct call
+to the runner). Each run is processed in one transaction under a row lock on run
+(``for update skip locked``), so several dispatcher instances do not interfere with each other.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class Dispatcher:
         self.db, self.store, self.settings, self.impls, self.enqueue = db, store, settings, impls, enqueue
 
     def tick(self) -> int:
-        """Один проход по активным прогонам; возвращает число отправленных в очередь стадий."""
+        """One pass over active runs; returns the number of stages sent to the queue."""
         with self.db.tx() as conn:
             run_ids = [r["id"] for r in conn.execute(
                 "select id from perception.run where status = any(%s) order by created_at", [list(ACTIVE)])]
@@ -45,12 +45,12 @@ class Dispatcher:
             for sr_id, queue in to_enqueue:
                 try:
                     self.enqueue(str(sr_id), queue)
-                except Exception:  # noqa: BLE001 — стадия останется queued, сторож вернёт её в pending
+                except Exception:  # noqa: BLE001 - the stage stays queued, the watchdog moves it back to pending
                     log.exception("enqueue failed", extra={"stage_run_id": str(sr_id)})
             queued += len(to_enqueue)
         return queued
 
-    # ------------------------------------------------------------------ один прогон
+    # ------------------------------------------------------------------ one run
     def _advance(self, run_id: Any) -> list[tuple[Any, str]]:
         to_enqueue: list[tuple[Any, str]] = []
         with self.db.tx() as conn:
@@ -61,7 +61,7 @@ class Dispatcher:
                 return []
             match = conn.execute("select * from core.match where id = %s", [run["match_id"]]).fetchone()
             config = effective_config(run["config"], run["match_id"])
-            while True:  # попадания в кэш открывают следующие стадии в этом же проходе
+            while True:  # cache hits unlock the next stages within this same pass
                 rows = {r["stage"]: r for r in conn.execute(
                     "select * from perception.stage_run where run_id = %s", [run_id])}
                 ready = ready_stages({s: r["status"] for s, r in rows.items()})
@@ -76,7 +76,7 @@ class Dispatcher:
 
     def _schedule(self, conn: psycopg.Connection, run: dict, match: dict, config: dict,
                   rows: dict, stage: str, to_enqueue: list) -> bool:
-        """True, если стадия завершилась прямо здесь (кэш) и граф надо пересчитать."""
+        """True if the stage finished right here (cache) and the graph must be recalculated."""
         impl = self.impls[stage]
         sr = rows[stage]
         dep_hashes = {d: rows[d]["output_hash"] or "" for d in deps_of(stage)}
@@ -121,7 +121,7 @@ class Dispatcher:
             return
         if all(s == S.SUCCEEDED for s in st):
             conn.execute("update perception.run set status='succeeded', finished_at=now() where id=%s", [rid])
-            # первый успешный прогон матча становится активным автоматически
+            # the first successful run of a match becomes active automatically
             conn.execute("select perception.activate_run(%s, %s, 'auto')", [run["match_id"], rid])
             emit(conn, rid, "run.finished", None, {})
             return

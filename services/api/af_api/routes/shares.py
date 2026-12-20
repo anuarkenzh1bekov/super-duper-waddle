@@ -34,7 +34,7 @@ def create_share(match_id: uuid.UUID, body: ShareIn, request: Request, p: Princi
                      " values (%s,%s,%s,%s,%s)", [lid, match_id, hash_token(token), p.subject, exp])
         conn.execute("insert into core.audit_log (actor, action, match_id, details)"
                      " values (%s,'share.create',%s,jsonb_build_object('link_id',%s::text))", [p.subject, match_id, str(lid)])
-    # токен показывается один раз: в БД только хеш
+    # the token is shown once: the DB keeps only its hash
     return {"id": str(lid), "token": token, "expires_at": exp,
             "path": f"/v1/shared/{token}"}
 
@@ -63,7 +63,7 @@ def revoke_share(link_id: uuid.UUID, request: Request, p: Principal = Depends(ad
 
 @router.get("/v1/shared/{token}")
 def exchange(token: str, request: Request):
-    """Обмен токена ссылки на HttpOnly-cookie и редирект на чистый адрес (токен уходит из URL)."""
+    """Exchange the share link token for an HttpOnly cookie and redirect to a clean URL (the token leaves the URL)."""
     s = request.app.state.settings
     with request.app.state.db.tx() as conn:
         link = conn.execute("select id, match_id from core.share_link where token_hash=%s and revoked_at is null"
@@ -82,7 +82,7 @@ _MEDIA = re.compile(r"^/media/(runs|matches)/([0-9a-f-]{36})/")
 
 @router.get("/internal/media-auth")
 def media_auth(request: Request):
-    """Для forward_auth в Caddy: 200, если cookie даёт доступ к матчу, которому принадлежит файл."""
+    """For Caddy forward_auth: 200 if the cookie grants access to the match that owns the file."""
     p = resolve_principal(request)
     if p is None:
         return Response(status_code=401)

@@ -1,4 +1,4 @@
-"""Коды ошибок API. В ответах нет локализованного текста: только ``code`` и ``params``."""
+"""API error codes. Responses carry no localized text, only ``code`` and ``params``."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class ErrorCode(StrEnum):
     INTERNAL = "internal_error"
 
 
-# Причины отклонения видео при валидации (video_asset.reject_code)
+# Reasons a video is rejected during validation (video_asset.reject_code)
 class RejectCode(StrEnum):
     UNREADABLE = "unreadable_media"
     NO_VIDEO_STREAM = "no_video_stream"
@@ -35,7 +35,7 @@ class RejectCode(StrEnum):
     UNSUPPORTED_CODEC = "unsupported_codec"
 
 
-# Предупреждения качества (не блокируют обработку)
+# Quality warnings (they do not block processing)
 class WarningCode(StrEnum):
     LOW_RESOLUTION = "low_resolution"
     VARIABLE_FRAME_RATE = "variable_frame_rate"

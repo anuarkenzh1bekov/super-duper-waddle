@@ -57,7 +57,7 @@ def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Prin
         get_match_or_404(conn, p, match_id)
 
         def do():
-            # в MVP одно видео на матч: новая загрузка невозможна при уже принятом файле или открытой сессии
+            # MVP allows one video per match: a new upload is impossible once a file is accepted or a session is open
             busy = conn.execute(
                 "select 1 from core.video_asset where match_id=%s and status <> 'rejected'"
                 " union all select 1 from core.upload_session where match_id=%s and status='open'"
@@ -112,7 +112,7 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
     db, s3 = request.app.state.db, request.app.state.s3
     with db.tx() as conn:
         u = _session(conn, upload_id, lock=True)
-        if u["status"] == "completed":  # повтор запроса
+        if u["status"] == "completed":  # repeated request
             return {"asset_id": str(u["asset_id"]), "status": "validating"}
         if u["status"] != "open":
             raise ApiError(ErrorCode.UPLOAD_STATE, {"status": u["status"]})
@@ -121,7 +121,7 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
         try:
             s3.complete_multipart(u["s3_key"], u["s3_upload_id"], parts)
         except ClientError as e:
-            if s3.head(u["s3_key"]) is None:  # части не сошлись и объекта нет
+            if s3.head(u["s3_key"]) is None:  # parts did not match and the object is missing
                 raise ApiError(ErrorCode.UPLOAD_STATE, {"reason": "complete_failed"}) from e
         head = s3.head(u["s3_key"])
         if head is None or head["size"] != u["size_bytes"]:
@@ -134,7 +134,7 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
             " values (%s,%s,%s,%s,%s,%s,'validating')",
             [aid, u["match_id"], seq, u["s3_key"], u["size_bytes"], head["etag"]])
         conn.execute("update core.upload_session set status='completed', asset_id=%s where id=%s", [aid, upload_id])
-    try:  # после коммита; при сбое файл останется validating, его подберёт планировщик
+    try:  # after commit; on failure the file stays in validating, the scheduler picks it up
         request.app.state.tasks.validate_video(str(aid))
     except Exception:  # noqa: BLE001
         import logging

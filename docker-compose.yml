@@ -1,5 +1,5 @@
-# Каркас: postgres, redis, minio, migrate, api, scheduler, воркеры cpu/gpu, caddy.
-# Не запускалось в этом окружении (нет docker): проверен только синтаксис YAML.
+# Scaffold: postgres, redis, minio, migrate, api, scheduler, cpu/gpu workers, caddy.
+# Not run in this environment (no docker): only the YAML syntax was checked.
 x-app: &app
   build: {context: ., dockerfile: infra/docker/Dockerfile}
   restart: unless-stopped
@@ -33,7 +33,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: [redis-server, --save, "", --appendonly, "no"]  # очередь транспортная, состояние в Postgres
+    command: [redis-server, --save, "", --appendonly, "no"]  # queue is transport only, state lives in Postgres
     networks: [internal]
 
   minio:
@@ -44,11 +44,11 @@ services:
       MINIO_ROOT_USER: ${AF_S3_ACCESS_KEY:?set in .env}
       MINIO_ROOT_PASSWORD: ${AF_S3_SECRET_KEY:?set in .env}
     volumes: [miniodata:/data]
-    ports: ["127.0.0.1:9000:9000"]  # dev: браузер грузит видео по presigned-ссылкам прямо в MinIO
+    ports: ["127.0.0.1:9000:9000"]  # dev: the browser uploads video straight to MinIO via presigned URLs
     networks: [internal, default]
 
-  # Бакет читается анонимно ТОЛЬКО внутри сети: Caddy отдаёт файлы после проверки доступа в api.
-  # MinIO наружу (кроме dev-порта выше) не публикуется. В проде заменить на подписанные запросы.
+  # The bucket is readable anonymously ONLY inside the network: Caddy serves files after the access check in api.
+  # MinIO is not published externally (except the dev port above). In production, replace with signed requests.
   minio-init:
     image: minio/mc:latest
     restart: "no"
@@ -104,7 +104,7 @@ services:
 
   worker-gpu:
     <<: *app
-    # одна GPU-задача за раз; для реальных моделей добавить deploy.resources.reservations.devices
+    # one GPU task at a time; for real models add deploy.resources.reservations.devices
     command: [celery, -A, af_pipeline.celery_app, worker, -Q, gpu, -c, "1", --loglevel=INFO]
     environment: *pipeline-env
     depends_on: {migrate: {condition: service_completed_successfully}}

@@ -1,4 +1,4 @@
-"""Общие контракты между сервисами: стадии, события прогона, коды ошибок."""
+"""Shared contracts between services: stages, run events, error codes."""
 
 from af_contracts.errors import ErrorCode, RejectCode, WarningCode
 from af_contracts.tasks import (

@@ -1,7 +1,7 @@
-"""Тонкий адаптер Celery: транспорт сообщений и больше ничего.
+"""Thin Celery adapter: message transport and nothing else.
 
-Состояние, повторы и ограждение живут в Postgres; потеря сообщения лечится сторожем.
-Очереди: ``cpu`` и ``gpu``; воркер GPU запускается с ``-Q gpu -c 1`` (одна GPU-задача за раз).
+State, retries and fencing live in Postgres; the watchdog recovers from lost messages.
+Queues: ``cpu`` and ``gpu``; the GPU worker runs with ``-Q gpu -c 1`` (one GPU task at a time).
 """
 
 from __future__ import annotations

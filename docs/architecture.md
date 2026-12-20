@@ -1,87 +1,87 @@
-# ActionFlow: архитектура бэкенда (без кода, без ML-моделей)
+# ActionFlow: backend architecture (no code, no ML models)
 
 ## Context
-ActionFlow превращает видео матча с одной камеры в разбор игры и отвечает на вопросы тренера вердиктом, цифрами и клипами. В репозитории пока только README и PDF с продуктовым планом. Нужен быстрый и надёжный бэкенд; сроки не критерий. ML-модели не проектируем: бэкенд видит их как стадии с контрактами, на время разработки стадии заменяются заглушками (mock).
+ActionFlow turns single-camera match video into a game review and answers coach questions with a verdict, numbers and clips. The repository currently contains only a README and a PDF with the product plan. A fast and reliable backend is needed; deadlines are not a criterion. ML models are not designed here: the backend sees them as stages with contracts, and during development the stages are replaced with stubs (mock).
 
-## Принятые решения (по обсуждению)
-| Тема | Решение |
+## Decisions made (from discussion)
+| Topic | Decision |
 |---|---|
-| Стиль | **3 сервиса**: `api`, `cv-pipeline`, `agent`; внутри модули с портами |
-| БД | **Одна Postgres, схемы по владельцам** (`core`, `perception`, `agent`, `read`), чужое читается только через views; роли `api_rw`, `pipeline_rw`, `agent_ro` |
-| Правки пользователя | Отдельная таблица `correction`, накладывается через view `events_effective` |
-| Метрики | Стандартные хранятся готовыми; нестандартные считает агент на лету по `events_effective` |
-| Игроки | Пока безымянные; `track.player_id` nullable, таблица `player` закладывается на будущее |
-| Оркестрация | **Celery + Redis** (только транспорт); состояние в Postgres (`run`, `stage_run`); диспетчер, сторож с heartbeat, пауза `waiting_for_input` |
-| Куски видео, параллельные GPU, политика плохого видео | Настройки; решаются после замеров реальных моделей |
-| Агент | LLM планирует и формулирует; **код** считает, подставляет числа и выносит вердикт; вопросы полностью свободные; облачная LLM за интерфейсом провайдера |
-| Видео | MP4 + Range, прокси 720p |
-| 2D-схема | Предрассчитанные куски (~30 с, 10 Гц) в S3, фронт берёт по presigned-ссылкам |
-| Доступ в MVP | Админ-токен + публичные read-only ссылки по токену; поле владельца в схеме |
-| Репозиторий | Монорепо: 3 сервиса + общие пакеты |
-| Оригиналы видео | Хранить, удалять по запросу (каскад) |
-| Языки | Весь бэкенд на Python (api на FastAPI). Go для api рассматривали и отклонили: узкие места не в api, цена — два языка и нейтральные контракты. Rust только точечно, после профилирования горячих циклов CV (PyO3), в плане не закладывается |
-| Плагины спорта | Общий пакет `sports` (библиотека), подключается к `cv-pipeline` и `agent` *(допущение, не подтверждено)* |
+| Style | **3 services**: `api`, `cv-pipeline`, `agent`; modules with ports inside |
+| DB | **One Postgres, schemas per owner** (`core`, `perception`, `agent`, `read`); foreign data is read only through views; roles `api_rw`, `pipeline_rw`, `agent_ro` |
+| User corrections | Separate table `correction`, applied through the view `events_effective` |
+| Metrics | Standard metrics are stored ready-made; non-standard metrics are computed on the fly by the agent from `events_effective` |
+| Players | Unnamed for now; `track.player_id` is nullable, table `player` is reserved for the future |
+| Orchestration | **Celery + Redis** (transport only); state in Postgres (`run`, `stage_run`); dispatcher, watchdog with heartbeat, `waiting_for_input` pause |
+| Video chunks, parallel GPUs, bad-video policy | Settings; decided after measuring real models |
+| Agent | LLM plans and formulates; **code** computes, substitutes numbers and issues the verdict; questions are fully free-form; cloud LLM sits behind a provider interface |
+| Video | MP4 + Range, 720p proxy |
+| 2D diagram | Precomputed chunks (~30 s, 10 Hz) in S3; frontend fetches them via presigned links |
+| Access in MVP | Admin token + public read-only links by token; owner field in schema |
+| Repository | Monorepo: 3 services + shared packages |
+| Original videos | Kept, deleted on request (cascade) |
+| Languages | Whole backend in Python (api on FastAPI). Go for api was considered and rejected: the bottlenecks are not in api, and the cost is two languages and neutral contracts. Rust only point-wise, after profiling hot CV loops (PyO3); not part of the plan |
+| Sport plugins | Shared package `sports` (library), used by `cv-pipeline` and `agent` *(assumption, not confirmed)* |
 
-## Сервисы
-- **api** (FastAPI): единственный вход для фронта; загрузка видео напрямую в S3 по presigned multipart; матчи, отчёты, события, метрики, клипы, экспорт PDF/CSV (асинхронно); ручная калибровка (4 точки) и правки; SSE-прогресс; прокси к agent; владеет схемой `core`.
-- **cv-pipeline**: стадии `probe, proxy, calibrate, detect, track, teams, game_state, events, metrics, clips, viewer_chunks, finalize` (граф зависимостей см. раздел «Пайплайн»); воркеры GPU (detect, teams, calibrate) и CPU (остальное); спорт-плагины; пишет Parquet в S3 и данные в `perception`. Видео режется на куски на detect; track идёт по всему потоку детекций.
-- **agent**: внутренний HTTP для `api`; читает только `read.*` через роль `agent_ro`; пишет только в `agent.*`.
-- Вспомогательные: `scheduler` (диспетчер + сторож), `postgres`, `redis`, `minio`, `proxy` (Caddy/nginx, TLS), `prometheus`, `grafana`.
-- Связи: api→pipeline через очередь; pipeline→api прогресс через Redis pub/sub→SSE; api→agent синхронный HTTP с таймаутом; агент→данные чтение views; большие файлы только через S3.
+## Services
+- **api** (FastAPI): the only entry point for the frontend; video upload goes directly to S3 via presigned multipart; matches, reports, events, metrics, clips, PDF/CSV export (asynchronous); manual calibration (4 points) and corrections; SSE progress; proxy to agent; owns schema `core`.
+- **cv-pipeline**: stages `probe, proxy, calibrate, detect, track, teams, game_state, events, metrics, clips, viewer_chunks, finalize` (dependency graph in section "Pipeline"); GPU workers (detect, teams, calibrate) and CPU workers (everything else); sport plugins; writes Parquet to S3 and data to `perception`. Video is cut into chunks at detect; track runs over the whole detection stream.
+- **agent**: internal HTTP for `api`; reads only `read.*` via role `agent_ro`; writes only to `agent.*`.
+- Auxiliary: `scheduler` (dispatcher + watchdog), `postgres`, `redis`, `minio`, `proxy` (Caddy/nginx, TLS), `prometheus`, `grafana`.
+- Links: api to pipeline through the queue; pipeline to api progress through Redis pub/sub, then SSE; api to agent synchronous HTTP with a timeout; agent to data by reading views; large files only through S3.
 
-## Модель данных
-- `core`: match (sport, `active_run_id`, owner, consent flags), video_asset (+ quality_report), calibration, team, player (на будущее), correction, share_link.
-- `perception`: run (версии конфига/моделей/плагина, GPU-секунды), stage_run (ключ кэша, артефакт, heartbeat), track, event (+confidence, источник rule/model/manual), event_participant, metric, metric_evidence, clip, model_version.
-- `agent`: hypothesis, hypothesis_step, hypothesis_claim (каждое число → шаг).
+## Data model
+- `core`: match (sport, `active_run_id`, owner, consent flags), video_asset (+ quality_report), calibration, team, player (for the future), correction, share_link.
+- `perception`: run (config/model/plugin versions, GPU-seconds), stage_run (cache key, artifact, heartbeat), track, event (+confidence, source rule/model/manual), event_participant, metric, metric_evidence, clip, model_version.
+- `agent`: hypothesis, hypothesis_step, hypothesis_claim (each number maps to a step).
 - `read`: events_effective, metrics_effective, tracks_effective, clips, confidence_summary.
-- Ключевая идея: матч имеет много прогонов; пользователь и агент видят `active_run_id`; абляции и сравнение моделей идут параллельно без поломки отчёта.
-- Покадровые треки только в Parquet; индексы `(run_id,type,time)`, `(run_id,team)`.
+- Key idea: a match has many runs; the user and the agent see `active_run_id`; ablations and model comparisons run in parallel without breaking the report.
+- Per-frame tracks live only in Parquet; indexes `(run_id,type,time)`, `(run_id,team)`.
 
-## Пайплайн
-- Стадия = функция «входные артефакты + конфиг → выходной артефакт», ключ кэша `hash(входы, конфиг, версия модели)`.
-- Атомарная запись артефакта (tmp → rename), потом статус `succeeded`; чекпоинты по кускам на detect.
-- Heartbeat воркера; сторож возвращает зависшие стадии в очередь; идемпотентность стадий.
-- Статусы: pending, running, succeeded, failed, `waiting_for_input` (калибровка не удалась, ждём 4 точки).
-- Mock-стадии для разработки всего бэкенда без моделей.
-- **Граф стадий:** `probe → {proxy, calibrate(ранняя, параллельная), detect}`; `detect → track → teams`; `{calibrate, track, teams} → game_state → events → metrics → {clips, viewer_chunks} → finalize`. Ручная калибровка блокирует только зависимые стадии (`game_state` и далее), GPU продолжает `detect`.
-- **Единая шкала времени:** `proxy` создаёт `timebase.json` (CFR на частоте анализа 10–25 к/с); все стадии используют только её.
-- **Артефакты:** `runs/{run_id}/{stage}/...` в S3, `manifest.json` (хеши входов, конфиг, версии, счётчики, тайминги, показатели качества), маркер `_SUCCESS` последним. Ключ кэша = хеш(артефакты входов + конфиг + версия модели/плагина).
-- **Чекпоинт `detect`** = кусок видео (по умолчанию 2 мин, настройка); детекции в `chunk_NNNN.parquet`; `track` идёт по всем детекциям сразу (без чтения видео).
-- **Ворота качества** на каждой стадии: `ok` / `warning` (в `run.warnings`, видно в отчёте) / `waiting_for_input` / `failed`; пороги в конфиге.
-- **Спорт-плагин определяет:** модель площадки и ключевые точки калибровки; способ деления на команды (футбол: цвет формы + вратарь; волейбол: сторона сетки со сменой сторон по партиям); границы площадки и правила дорисовки мяча; детекторы событий; тактические метрики.
-- **Влияние правок:** ручная калибровка → с `game_state`; склейка/разрыв треков → с `teams`/`game_state`; правка события → только `metrics`, `clips`, `finalize`; смена детектора → с `detect`; смена правил событий → с `events`.
-- **Клипы:** хранятся как диапазоны времени (плеер играет интервал из proxy); файлы рендерятся только для «моментов для разбора», доказательств гипотез и экспорта/шаринга.
-- **Активация прогона:** первый успешный прогон матча становится активным автоматически, последующие вручную (`active_run_id`).
-- **GPU:** одна GPU-задача за раз; мелкая нарезка (кусок detect) позволяет вставлять короткие стадии других матчей по приоритету.
+## Pipeline
+- A stage is a function from input artifacts plus config to an output artifact, with cache key `hash(inputs, config, model version)`.
+- Atomic artifact write (tmp, then rename), then status `succeeded`; checkpoints per chunk at detect.
+- Worker heartbeat; the watchdog returns stalled stages to the queue; stages are idempotent.
+- Statuses: pending, running, succeeded, failed, `waiting_for_input` (calibration failed, waiting for 4 points).
+- Mock stages for developing the whole backend without models.
+- **Stage graph:** `probe → {proxy, calibrate (early, parallel), detect}`; `detect → track → teams`; `{calibrate, track, teams} → game_state → events → metrics → {clips, viewer_chunks} → finalize`. Manual calibration blocks only the dependent stages (`game_state` and later), while the GPU keeps running `detect`.
+- **Single time scale:** `proxy` creates `timebase.json` (CFR at the analysis rate of 10-25 frames/s); all stages use only this timebase.
+- **Artifacts:** `runs/{run_id}/{stage}/...` in S3, `manifest.json` (input hashes, config, versions, counters, timings, quality metrics), marker `_SUCCESS` written last. Cache key = hash(input artifacts + config + model/plugin version).
+- **Checkpoint `detect`** = a video chunk (2 min by default, configurable); detections go to `chunk_NNNN.parquet`; `track` runs over all detections at once (without reading video).
+- **Quality gates** at each stage: `ok` / `warning` (recorded in `run.warnings`, visible in the report) / `waiting_for_input` / `failed`; thresholds live in config.
+- **The sport plugin defines:** the pitch model and calibration key points; the way teams are split (football: kit color + goalkeeper; volleyball: side of the net, with side changes between sets); pitch boundaries and ball interpolation rules; event detectors; tactical metrics.
+- **Impact of corrections:** manual calibration triggers `game_state`; merging or splitting tracks triggers `teams`/`game_state`; editing an event triggers only `metrics`, `clips`, `finalize`; changing the detector triggers `detect`; changing event rules triggers `events`.
+- **Clips:** stored as time ranges (the player plays the interval from the proxy); files are rendered only for "moments for review", hypothesis evidence, and export/sharing.
+- **Run activation:** the first successful run of a match becomes active automatically; later runs are activated manually (`active_run_id`).
+- **GPU:** one GPU task at a time; small chunking (the detect chunk) allows short stages of other matches to be inserted by priority.
 
-## Агент
-- LLM: разбор типа вопроса → структурный план (проверяется схемой) → вызовы инструментов → формулировка по шаблону.
-- Инструменты (read-only, типизированные, нет SQL): `describe_data`, `aggregate`, `list_events`, `followed_by`, `compare_cohorts`, `get_metric`, `state_at_events`, `to_clips` (подробности в разделе «Инструменты агента»).
-- Числа в ответе подставляет код из результатов (`result_id`); LLM чисел не пишет.
-- Вердикт по правилам: мало эпизодов → «данных недостаточно»; разница с базой + доверительный интервал → «подтверждено/не подтверждено»; много низкоуверенных событий → оговорка. Пороги настраиваются.
-- Именованные зоны и глоссарий из спорт-плагина; вопросы про игрока через выбранный в UI трек; условная роль по средней позиции.
-- Неподдерживаемое понятие → отказ с подсказкой или один уточняющий вопрос.
-- Лимиты шагов/времени/стоимости, кэш, стрим шагов в SSE; вопросы пользователя считаются недоверенным текстом.
-- Шаблоны вопросов — «рецепты» планов, а не ограничения.
+## Agent
+- LLM: classify the question type → structured plan (validated by schema) → tool calls → template-based formulation.
+- Tools (read-only, typed, no SQL): `describe_data`, `aggregate`, `list_events`, `followed_by`, `compare_cohorts`, `get_metric`, `state_at_events`, `to_clips` (details in section "Agent tools").
+- Numbers in the answer are filled in by code from tool results (`result_id`); the LLM does not write numbers.
+- The verdict follows rules: few episodes give "insufficient data"; a difference from the baseline plus a confidence interval gives "confirmed" or "not confirmed"; many low-confidence events add a caveat. Thresholds are configurable.
+- Named zones and the glossary come from the sport plugin; questions about a player go through the track selected in the UI; conditional role from average position.
+- An unsupported concept leads to a refusal with a hint, or to one clarifying question.
+- Limits on steps, time and cost; cache; step streaming over SSE; user questions are treated as untrusted text.
+- Question templates are plan recipes and do not restrict what can be asked.
 
-## API и доставка
-`/v1`, OpenAPI как контракт для React, единый формат ошибок, пагинация, идемпотентные ключи на загрузку и старт прогона, лимиты по IP. SSE: прогресс прогона и поток ответа агента. Presigned-ссылки с коротким TTL.
+## API and delivery
+`/v1`, OpenAPI as the contract for React, unified error format, pagination, idempotency keys for upload and run start, IP limits. SSE: run progress and the agent answer stream. Presigned links with a short TTL.
 
-## Сквозные требования
-- Наблюдаемость: JSON-логи с `run_id/stage/match_id`; метрики длительности стадий, GPU-секунд на матч, очередь, задержка и токены агента; алерты в Telegram.
-- Безопасность: роли БД с минимумом прав, проверка загрузок ffprobe, лимиты, секреты из env, CORS.
-- Приватность: флаги согласия на съёмку и на обучение (по умолчанию нет), каскадное удаление (S3, БД, кэш, логи агента), отзыв публичных ссылок.
-- Бэкапы: ночной дамп Postgres, версионирование S3, проверка восстановления.
-- Тесты: сквозные на mock-стадиях, контрактные между сервисами, golden-тесты метрик, тесты инструментов агента и верификатора (выдуманные числа должны отбрасываться).
-- Оценка: офлайн-задачи (не сервис), схема `eval`, воспроизводимость через версии прогонов; набор ~100 вопросов включает неоднозначные и невыполнимые.
+## Cross-cutting requirements
+- Observability: JSON logs with `run_id/stage/match_id`; metrics for stage duration, GPU-seconds per match, queue length, agent latency and tokens; alerts to Telegram.
+- Security: DB roles with minimal privileges, ffprobe validation of uploads, limits, secrets from env, CORS.
+- Privacy: consent flags for filming and for training (default: no), cascading delete (S3, DB, cache, agent logs), revocation of public links.
+- Backups: nightly Postgres dump, S3 versioning, restore verification.
+- Tests: end-to-end on mock stages, contract tests between services, golden tests for metrics, tests for agent tools and the verifier (invented numbers must be rejected).
+- Evaluation: offline tasks (not a service), schema `eval`, reproducibility through run versions; a set of ~100 questions includes ambiguous and unanswerable ones.
 
-## Правило про PDF
-Продуктовый план (PDF) в репозиторий не кладём: не добавляем в коммиты, в `.gitignore` заносим `*.pdf`. Нужные выводы из него живут в `docs/` в виде текста (ADR, контракты).
+## PDF rule
+The product plan (PDF) is not committed to the repository: it is not added to commits, and `*.pdf` is added to `.gitignore`. The needed conclusions from it live in `docs/` as text (ADRs, contracts).
 
-## Структура репозитория
-`services/api`, `services/cv-pipeline`, `services/agent`, `packages/contracts` (схемы событий, планов, ответов), `packages/sports` (плагины football/volleyball, глоссарий, зоны), `packages/common` (БД, S3, логи), `infra/` (compose, миграции по схемам), `docs/` (ADR, контракты стадий).
+## Repository structure
+`services/api`, `services/cv-pipeline`, `services/agent`, `packages/contracts` (schemas: events, plans, responses), `packages/sports` (football/volleyball plugins, glossary, zones), `packages/common` (DB, S3, logs), `infra/` (compose, migrations per schema), `docs/` (ADRs, stage contracts).
 
-## Дерево репозитория
+## Repository tree
 ```
 actionflow/
 ├── services/
@@ -89,109 +89,109 @@ actionflow/
 │   ├── cv-pipeline/    pipeline/{engine,stages(+mock),ports,adapters,artifacts}, worker_gpu.py, worker_cpu.py, scheduler.py, tests/
 │   └── agent/          agent/{planner,tools,verdict,verifier,llm,server.py}, tests/
 ├── packages/
-│   ├── contracts/      схемы: события, планы, ответы, SSE-сообщения
-│   ├── sports/         football/, volleyball/ (события, зоны, тактика, глоссарий, рецепты)
-│   └── common/         БД, S3, логи, настройки
-├── evaluation/         наборы, метрики, отчёты (схема eval.*)
+│   ├── contracts/      schemas: events, plans, responses, SSE messages
+│   ├── sports/         football/, volleyball/ (events, zones, tactics, glossary, recipes)
+│   └── common/         DB, S3, logs, settings
+├── evaluation/         sets, metrics, reports (schema eval.*)
 ├── infra/              docker-compose.yml, migrations/(core,perception,agent,read,eval), db-roles.sql, observability/
 ├── docs/               adr/, stage-contracts.md
-├── .gitignore          (включая *.pdf)
+├── .gitignore          (including *.pdf)
 └── README.md
 ```
-Схема взаимодействия: browser → proxy → api; api → Redis (очередь) → scheduler/workers; api → agent (HTTP); agent → Postgres `read.*` (read-only); все сервисы → MinIO (S3) для больших файлов; внешняя LLM только у agent.
+Interaction diagram: browser → proxy → api; api → Redis (queue) → scheduler/workers; api → agent (HTTP); agent → Postgres `read.*` (read-only); all services → MinIO (S3) for large files; the external LLM is reached only from agent.
 
-## Схема БД (детали, согласовано)
-**Правила:** один писатель на таблицу; человеческий ввод в `core`, машинный результат в `perception`, слияние в `read`; FK только `perception → core` (CASCADE по матчу), обратные ссылки без FK; uuid v7 (генерирует приложение) для матча/прогона/гипотезы, bigint identity для событий/метрик/клипов; время `t_ms` по `timebase` + `frame_idx`; координаты в целых см (`x_cm`, `y_cm`, начало в углу площадки); в БД коды причин и параметры, а не локализованные тексты; справочники типов событий/метрик вместо enum (заполняются из плагина); жёсткое каскадное удаление + `deletion_outbox` для S3.
+## DB schema (details, agreed)
+**Rules:** one writer per table; human input in `core`, machine output in `perception`, merge in `read`; FKs only from `perception` to `core` (CASCADE by match), back-references without FKs; uuid v7 (generated by the application) for match/run/hypothesis, bigint identity for events/metrics/clips; time `t_ms` from `timebase` + `frame_idx`; coordinates in whole centimeters (`x_cm`, `y_cm`, origin at a corner of the pitch); the DB stores reason codes and parameters, not localized text; lookup tables for event/metric types instead of enums (filled from the plugin); hard cascading delete + `deletion_outbox` for S3.
 
-**core:** `sport`, `match` (+ размеры площадки, consent_filming, consent_training=false), `match_team` (side A/B, is_ours, цвета формы), `video_asset` (seq_no, offset_ms, sha256, fps, is_vfr; в MVP один файл), `upload_session`, `manual_calibration`, `match_period` (ручные периоды, направление атаки), `correction` (target_kind/target_id, action delete/edit/add/merge_tracks/split_track/relabel_team, payload, before, reverted_at; откат пометкой; для переноса между прогонами: `anchor` jsonb (type, t_ms, team), `origin_correction_id`, `match_status` applied/unmatched), `share_link` (хранится хеш токена), `hypothesis_feedback`, `export_job`, `idempotency_key`, `deletion_outbox`.
+**core:** `sport`, `match` (+ pitch dimensions, consent_filming, consent_training=false), `match_team` (side A/B, is_ours, kit colors), `video_asset` (seq_no, offset_ms, sha256, fps, is_vfr; one file in MVP), `upload_session`, `manual_calibration`, `match_period` (manual periods, attack direction), `correction` (target_kind/target_id, action delete/edit/add/merge_tracks/split_track/relabel_team, payload, before, reverted_at; reverted by marking; for carrying over between runs: `anchor` jsonb (type, t_ms, team), `origin_correction_id`, `match_status` applied/unmatched), `share_link` (stores a hash of the token), `hypothesis_feedback`, `export_job`, `idempotency_key`, `deletion_outbox`.
 
-**perception:** `model_version`, `sport_event_type`, `sport_metric_def`, `run` (purpose, config, config_hash, plugin/pipeline version, parent_run_id, warnings, quality, artifacts, gpu/cpu seconds), `stage_run` (gate, cache_key, input_hashes, reused_from, heartbeat), `stage_chunk`, `active_run` (пишется только функцией `perception.activate_run`; прогон создаётся функцией `perception.create_run`), `calibration_segment`, `run_period`, `track`, `phase`, `event` (match_id денормализован, sequence_no, outcome, confidence + conf_components, x2/y2, attrs jsonb), `event_participant`, `metric` (scope, окно, ci, n_samples, stale, artifact_key, evidence_windows), `metric_evidence`, `clip`/`clip_event` (reason_code + params, file_key рендерится лениво).
+**perception:** `model_version`, `sport_event_type`, `sport_metric_def`, `run` (purpose, config, config_hash, plugin/pipeline version, parent_run_id, warnings, quality, artifacts, gpu/cpu seconds), `stage_run` (gate, cache_key, input_hashes, reused_from, heartbeat), `stage_chunk`, `active_run` (written only by function `perception.activate_run`; a run is created by function `perception.create_run`), `calibration_segment`, `run_period`, `track`, `phase`, `event` (match_id denormalized, sequence_no, outcome, confidence + conf_components, x2/y2, attrs jsonb), `event_participant`, `metric` (scope, window, ci, n_samples, stale, artifact_key, evidence_windows), `metric_evidence`, `clip`/`clip_event` (reason_code + params, file_key rendered lazily).
 
-**agent:** `hypothesis` (match_ids, run_ids, correction_watermark для пометки «устарело», plan, verdict, answer, версии prompt/tools, токены, стоимость), `hypothesis_step` (tool/args/result_id/result/hash), `hypothesis_claim` (step_id обязателен), `hypothesis_evidence` (диапазоны времени), `answer_cache`.
+**agent:** `hypothesis` (match_ids, run_ids, correction_watermark for the "outdated" flag, plan, verdict, answer, prompt/tools versions, tokens, cost), `hypothesis_step` (tool/args/result_id/result/hash), `hypothesis_claim` (step_id is required), `hypothesis_evidence` (time ranges), `answer_cache`.
 
-**eval:** `eval_set`, `eval_item`, `eval_result`, `hypothesis_gold` (теги ambiguous/unanswerable), `hypothesis_eval`.
+**eval:** `eval_set`, `eval_item`, `eval_result`, `hypothesis_gold` (tags ambiguous/unanswerable), `hypothesis_eval`.
 
-**read (контракт):** все views фильтруют по `read.allowed_matches()` (читает `app.match_ids` сессии; по умолчанию пусто); `match_context`, `events_effective` (event_ref `e:N`/`c:N`, правки наложены), `event_participants_effective`, `phases`, `tracks_effective`, `metrics_effective` (stale=false), `clips`, `confidence_summary`, `sport_event_types`, `metric_defs`, `match_status` (статус матча считается из прогонов, пайплайн его в core не пишет).
+**read (contract):** all views filter by `read.allowed_matches()` (reads the session's `app.match_ids`; empty by default); `match_context`, `events_effective` (event_ref `e:N`/`c:N`, corrections applied), `event_participants_effective`, `phases`, `tracks_effective`, `metrics_effective` (stale=false), `clips`, `confidence_summary`, `sport_event_types`, `metric_defs`, `match_status` (match status is computed from runs; the pipeline does not write it to `core`).
 
-**Правки между прогонами:** при `finalize` нового прогона задача в api копирует непогашенные правки на новый прогон по якорю (тип, время ±1–2 с, команда); не нашедшие пару получают `match_status=unmatched` и показываются тренеру списком.
+**Corrections across runs:** when `finalize` of a new run completes, a task in api copies open corrections to the new run by anchor (type, time ±1-2 s, team); corrections without a matching pair get `match_status=unmatched` and are shown to the coach as a list.
 
-**Права:** `migrator` (владелец объектов), `api_rw` (пишет core; читает read, perception.run/stage_run, agent; EXECUTE create_run/activate_run), `pipeline_rw` (пишет perception; читает нужные таблицы core), `agent_ro` (только read.*; пишет agent.*), `eval_rw`, `metrics_ro`.
-**Миграции:** одна общая история (Alembic) в `infra/migrations`, контейнер `migrate` до старта сервисов.
-**Индексы:** event(run_id,type_code,t_ms), event(run_id,team_side,type_code), event(match_id), event_participant(run_id,track_id), metric(run_id,name), частичный correction(match_id,run_id) WHERE reverted_at IS NULL, stage_run(status,heartbeat_at).
+**Rights:** `migrator` (owner of objects), `api_rw` (writes `core`; reads `read`, `perception.run`/`stage_run`, `agent`; EXECUTE create_run/activate_run), `pipeline_rw` (writes `perception`; reads the needed `core` tables), `agent_ro` (`read.*` only; writes `agent.*`), `eval_rw`, `metrics_ro`.
+**Migrations:** one shared history (Alembic) in `infra/migrations`; a `migrate` container runs before the services start.
+**Indexes:** event(run_id,type_code,t_ms), event(run_id,team_side,type_code), event(match_id), event_participant(run_id,track_id), metric(run_id,name), partial correction(match_id,run_id) WHERE reverted_at IS NULL, stage_run(status,heartbeat_at).
 
-## Инструменты агента (детали, согласовано)
-**Управление:** LLM один раз составляет структурный план; код валидирует и детерминированно исполняет основное сравнение и обязательные проверки; затем допускаются ограниченные дополнительные вызовы (≤12 всего, таймаут запроса 5 с, 30 с на вопрос, ≤200 строк в ответе инструмента). Результат инструмента детерминирован: `result_id = hash(tool, нормализованные args, scope, версия правок)`.
+## Agent tools (details, agreed)
+**Control:** the LLM drafts a structured plan once; code validates it and deterministically runs the main comparison and the mandatory checks; then a limited number of extra calls is allowed (≤12 in total, 5 s request timeout, 30 s per question, ≤200 rows per tool response). Tool results are deterministic: `result_id = hash(tool, normalized args, scope, correction version)`.
 
-**Блоки:** `EventFilter` (types, team, period, time, zone + zone_of, outcome, participant, attrs, phase, min_confidence; всё валидируется по справочникам плагина, ошибки возвращаются структурно с подсказками, ≤2 попытки исправления) и `Predicate` исхода (тип события, кто относительно исходного, окно, произошло/не произошло).
+**Building blocks:** `EventFilter` (types, team, period, time, zone + zone_of, outcome, participant, attrs, phase, min_confidence; everything is validated against the plugin's lookup tables, errors are returned in structured form with hints, ≤2 correction attempts) and an outcome `Predicate` (event type, who relative to the source, window, happened/did not happen).
 
-**Инструменты:** `describe_data` (всегда первым), `aggregate` (count/share/mean/median/sum + group_by), `list_events` (≤50), `followed_by` (главный примитив гипотез: окно только в том же периоде, censoring в `n_censored`, первое подходящее событие, `dedupe_ms`), `compare_cohorts` (доли: Wilson CI, Newcombe CI разности, Fisher; непрерывные: бутстрэп с фиксированным seed), `get_metric`, `state_at_events` (состояние команды в момент события со сдвигом), `to_clips` (подтверждающие и опровергающие примеры). Качество (доля низкоуверенных, средняя уверенность) встроено в результат каждого инструмента.
+**Tools:** `describe_data` (always first), `aggregate` (count/share/mean/median/sum + group_by), `list_events` (≤50), `followed_by` (the main primitive for hypotheses: window only within the same period, censoring in `n_censored`, first matching event, `dedupe_ms`), `compare_cohorts` (proportions: Wilson CI, Newcombe CI for the difference, Fisher; continuous: bootstrap with fixed seed), `get_metric`, `state_at_events` (team state at the event moment, with an offset), `to_clips` (supporting and refuting examples). Quality (share of low-confidence events, mean confidence) is built into every tool result.
 
-**Конверт результата:** `result_id`, `tool`, `scope`, `data` (числа по путям `$.rate`), `n`, `quality`, `event_refs`, `truncated`, `warnings`, `elapsed_ms`; утверждение ссылается на `(result_id, путь)`.
+**Result envelope:** `result_id`, `tool`, `scope`, `data` (numbers by paths such as `$.rate`), `n`, `quality`, `event_refs`, `truncated`, `warnings`, `elapsed_ms`; a claim references `(result_id, path)`.
 
-**Вердикт (три метки + код причины):** n < n_min (5) → insufficient/few_episodes; ширина CI разности > max_width (50 п.п.) → insufficient/wide_ci; нижняя граница CI > 0 и разность ≥ min_effect → confirmed; CI целиком ниже min_effect или обратный эффект → not_confirmed; иначе insufficient/inconclusive. Автоматическая проверка чувствительности (пересчёт без низкоуверенных событий; смена вердикта → insufficient/depends_on_recognition_quality); оговорка при доле низкоуверенных > 1/3; вердикт только по основному сравнению плана, остальное «наблюдения»; пороги в версионируемой `verdict_policy` (хранится `policy_version`), подбираются на реальных матчах; для метрик `min_effect` берётся из `sport_metric_def`.
+**Verdict (three labels + reason code):** n < n_min (5) → insufficient/few_episodes; width of the difference CI > max_width (50 percentage points) → insufficient/wide_ci; lower CI bound > 0 and difference ≥ min_effect → confirmed; whole CI below min_effect or reverse effect → not_confirmed; otherwise insufficient/inconclusive. Automatic sensitivity check (recalculation without low-confidence events; a verdict change → insufficient/depends_on_recognition_quality); caveat when the share of low-confidence events > 1/3; verdict only from the plan's main comparison, everything else is labeled "observations"; thresholds live in a versioned `verdict_policy` (stores `policy_version`) and are tuned on real matches; for metrics, `min_effect` comes from `sport_metric_def`.
 
-**Типы ответа:** hypothesis (с вердиктом), descriptive, episodes, comparison. **База сравнения:** явная → дополнение группы в том же матче → та же группа в другом периоде/матче; не пересекается с группой (проверка). **Допущения** (определение «длинный», «в центре» и т. п.) выбираются по умолчанию из глоссария плагина, показываются в ответе и меняются кликом; уточняющий вопрос только если без него нельзя.
+**Response types:** hypothesis (with verdict), descriptive, episodes, comparison. **Comparison baseline:** explicit → the complement of the group within the same match → the same group in another period/match; must not overlap the group (checked). **Assumptions** (definitions of "long", "in the center", etc.) default to the plugin glossary, are shown in the answer, and can be changed with one click; a clarifying question is asked only when it is required.
 
-**Текст без выдуманных чисел:** LLM пишет текст с плейсхолдерами `{{result_id:path}}`; любая цифра вне плейсхолдеров → отклонение; одна попытка исправления, затем детерминированный шаблонный ответ без прозы LLM.
+**Text without invented numbers:** the LLM writes text with placeholders `{{result_id:path}}`; any digit outside placeholders causes rejection; one correction attempt, then a deterministic template answer with no LLM prose.
 
-**Изменения схемы из-за агента:**
-- `perception.team_state` с шагом 1 с: run_id, team_side, t_ms, centroid_x/y_cm, def_line_cm, width_cm, depth_cm, hull_area_cm2, n_tracked, possession_side; view `read.team_state`. Игроковые ряды (`track_state`) отложены; индивидуальные показатели идут готовыми метриками по треку.
-- `track.position_role` (LB/CB/RB/CM…) + уверенность, выводится по средней позиции.
-- `sport_zone` (справочник зон плагина) и в `read.events_effective` колонки `x_att_cm`, `y_att_cm` (координаты, приведённые к направлению атаки команды по `match_period`).
-- Словарь атрибутов событий в плагине: `pass_length_cm`, `restart_kind` (goal_kick/free_kick/throw_in/open_play), получатель и т. д.
+**Schema changes caused by the agent:**
+- `perception.team_state` at a 1 s step: run_id, team_side, t_ms, centroid_x/y_cm, def_line_cm, width_cm, depth_cm, hull_area_cm2, n_tracked, possession_side; view `read.team_state`. Per-player series (`track_state`) are deferred; individual indicators are stored as ready-made metrics per track.
+- `track.position_role` (LB/CB/RB/CM...) plus confidence, derived from average position.
+- `sport_zone` (zone lookup from the plugin), and columns `x_att_cm`, `y_att_cm` in `read.events_effective` (coordinates normalized to the team's attack direction via `match_period`).
+- Event attribute dictionary in the plugin: `pass_length_cm`, `restart_kind` (goal_kick/free_kick/throw_in/open_play), receiver, etc.
 
-## API (детали, согласовано)
-**Правила:** `/v1`, JSON, uuid, `Accept-Language` ru/kk/en; ошибки `problem+json` с `code` и `params` (без готового текста); курсорная пагинация `{items,next_cursor}`; `Idempotency-Key` на создающие запросы; **`principal`** (админ или «ссылка на матч X, только чтение») через который идут все проверки доступа (аккаунты позже добавят новый вид principal); ответы по данным прогона кэшируются (`ETag` = run_id + версия правок).
+## API (details, agreed)
+**Rules:** `/v1`, JSON, uuid, `Accept-Language` ru/kk/en; errors as `problem+json` with `code` and `params` (no ready-made text); cursor pagination `{items,next_cursor}`; `Idempotency-Key` on create requests; **`principal`** (admin, or "link to match X, read-only"), through which all access checks go (accounts will add a new kind of principal later); responses for run data are cached (`ETag` = run_id + correction version).
 
-**Загрузка и разбор:** `POST /matches` (без согласия на съёмку 422) → `POST /matches/{id}/uploads` → `POST /uploads/{id}/parts` (presigned на куски) / `GET /uploads/{id}` (докачка) → `POST /uploads/{id}/complete` (статус `validating`) → воркер проверяет файл ffprobe в изоляции (`rejected` с причиной или `ready` с предупреждениями) → **первый прогон стартует автоматически**, дальнейшие `POST /matches/{id}/runs` вручную → SSE `GET /runs/{id}/events` (при подключении сначала `run.snapshot` из Postgres, потом живые дельты: `stage.started/progress/finished`, `run.warning`, `run.needs_input` {calibration, frame_url, точки площадки}, `run.finished/failed`) → `POST /matches/{id}/calibration` → чтение отчёта: `GET /matches/{id}`, `/summary`, `/events` (фильтры), `/timeline`, `/metrics`, `/tracks`, `/clips`, `/video`, `/viewer`.
+**Upload and parsing:** `POST /matches` (without filming consent: 422) → `POST /matches/{id}/uploads` → `POST /uploads/{id}/parts` (presigned, per part) / `GET /uploads/{id}` (resume) → `POST /uploads/{id}/complete` (status `validating`) → worker checks the file with ffprobe in isolation (`rejected` with a reason, or `ready` with warnings) → **the first run starts automatically**, later `POST /matches/{id}/runs` calls are manual → SSE `GET /runs/{id}/events` (on connect, first `run.snapshot` from Postgres, then live deltas: `stage.started/progress/finished`, `run.warning`, `run.needs_input` {calibration, frame_url, pitch points}, `run.finished/failed`) → `POST /matches/{id}/calibration` → reading the report: `GET /matches/{id}`, `/summary`, `/events` (filters), `/timeline`, `/metrics`, `/tracks`, `/clips`, `/video`, `/viewer`.
 
-**Вопрос и ответ:** `GET /matches/{id}/suggested-questions`; `POST /matches/{id}/questions` {текст, язык, контекст (выбранный трек, момент)} → 202 + `hypothesis_id`; SSE `GET /hypotheses/{id}/stream` (`plan`, `step`, `verdict`, `answer`, `done`/`error`); `GET /hypotheses/{id}` (вердикт + код причины, текст, цифры с интервалами, допущения с вариантами замены, оговорки-коды, шаги, клипы «подтверждает/опровергает», флаг `stale`); `POST /hypotheses/{id}/rerun` {допущения} (новая гипотеза с родителем); `POST /hypotheses/{id}/feedback`; история `GET /matches/{id}/hypotheses`. Вопрос доводится до конца и сохраняется даже при закрытой странице. **Публичные ссылки только читают отчёт, вопросы по ним запрещены.**
+**Question and answer:** `GET /matches/{id}/suggested-questions`; `POST /matches/{id}/questions` {text, language, context (selected track, moment)} → 202 + `hypothesis_id`; SSE `GET /hypotheses/{id}/stream` (`plan`, `step`, `verdict`, `answer`, `done`/`error`); `GET /hypotheses/{id}` (verdict + reason code, text, numbers with intervals, assumptions with replacement options, caveat codes, steps, "supporting/refuting" clips, `stale` flag); `POST /hypotheses/{id}/rerun` {assumptions} (new hypothesis with the original as parent); `POST /hypotheses/{id}/feedback`; history `GET /matches/{id}/hypotheses`. The question runs to completion and is saved even if the page is closed. **Public links can only read the report; questions through them are forbidden.**
 
-**Прочее:** правки (`POST /matches/{id}/corrections`, `DELETE /corrections/{id}`, `GET …?status=unmatched`), прогоны (`GET/POST runs`, `activate`, `cancel`), ссылки (`POST /matches/{id}/share-links`, токен показывается один раз, `DELETE /share-links/{id}`, чтение `/shared/{token}/...` теми же обработчиками), экспорт (`POST /matches/{id}/exports`, `GET /exports/{id}`), `DELETE /matches/{id}` (асинхронно, каскад), `/healthz`, `/readyz`. Внутренний контракт: `api → agent` потоковый `POST /internal/v1/ask`; `api → pipeline` через функции БД и задачи Celery (без HTTP).
+**Other:** corrections (`POST /matches/{id}/corrections`, `DELETE /corrections/{id}`, `GET …?status=unmatched`), runs (`GET/POST runs`, `activate`, `cancel`), links (`POST /matches/{id}/share-links`, token shown once, `DELETE /share-links/{id}`, reading `/shared/{token}/...` with the same handlers), export (`POST /matches/{id}/exports`, `GET /exports/{id}`), `DELETE /matches/{id}` (asynchronous, cascade), `/healthz`, `/readyz`. Internal contract: api to agent is a streaming `POST /internal/v1/ask`; api to pipeline goes through DB functions and Celery tasks (no HTTP).
 
-**Раздача тяжёлых файлов (уточняет прежнее решение про presigned):** видео, 2D-куски и клипы отдаются **через proxy с проверкой доступа (auth_request, байты отдаёт proxy из MinIO)**; загрузка видео остаётся по presigned multipart. Api генерирует не ссылки, а проверяет принадлежность матчу и токену.
+**Serving heavy files (refines the earlier presigned decision):** video, 2D chunks and clips are served through the proxy with an access check (auth_request; the proxy streams bytes from MinIO); video upload stays presigned multipart. Api does not issue links for these files. It checks that the resource belongs to the match and to the token.
 
-## Безопасность и приватность (детали, согласовано)
-**Модель угроз:** активы (видео людей и детей, данные матчей, токены, ключ LLM, GPU-время); нарушители (интернет, держатель ссылки, злонамеренный файл, вредоносный вопрос, скомпрометированный контейнер, наши ошибки).
+## Security and privacy (details, agreed)
+**Threat model:** assets (videos of people and children, match data, tokens, LLM key, GPU time); adversaries (internet, link holder, malicious file, malicious question, compromised container, our own mistakes).
 
-**Периметр:** наружу только 80/443; Postgres, Redis, MinIO, agent, Grafana, Prometheus только во внутренней сети (консоли через SSH-туннель/VPN); TLS, HSTS, строгий CORS, CSP, `X-Content-Type-Options`, запрет фреймов, `Referrer-Policy: no-referrer`; лимиты по IP и субъекту (жёстче на `/questions`, `/uploads`, неудачные входы), лимиты размера тела.
+**Perimeter:** only 80/443 exposed; Postgres, Redis, MinIO, agent, Grafana, Prometheus only on the internal network (consoles via SSH tunnel/VPN); TLS, HSTS, strict CORS, CSP, `X-Content-Type-Options`, frame denial, `Referrer-Policy: no-referrer`; limits per IP and per subject (stricter on `/questions`, `/uploads`, failed logins), body size limits.
 
-**Доступ:** админ-токен ≥256 бит, хеш в секретах, сравнение с постоянным временем, ротация одной командой. Ссылка на отчёт: 256-бит токен, в БД хеш, один раз показывается, привязана к матчу, только чтение, срок по умолчанию 30 дней, отзыв, без LLM. **Токен меняется на HttpOnly/Secure/SameSite cookie и перенаправление на чистый адрес; в логах proxy токен вырезается.** Админ тоже получает сессионный cookie (нужен для `<video>` и `auth_request`); CSRF: `SameSite=Strict` + только JSON + свой заголовок. IDOR: все запросы фильтруются по матчам субъекта; тестовая матрица субъект × эндпоинт × чужой матч.
+**Access:** admin token ≥256 bits, hash in secrets, constant-time comparison, one-command rotation. Report link: 256-bit token, hash stored in DB, shown once, bound to a match, read-only, default lifetime 30 days, revocable, no LLM. The token is exchanged for an HttpOnly/Secure/SameSite cookie with a redirect to a clean address; the proxy strips the token from logs. The admin also gets a session cookie (needed for `<video>` and auth_request). CSRF: `SameSite=Strict` + JSON only + a custom header. IDOR: all requests are filtered by the subject's matches; test matrix subject × endpoint × foreign match.
 
-**Загрузки:** лимиты размера/длительности/числа одновременных, abort незавершённых multipart через 2 суток, тип по содержимому; проверка и декодирование в изолированном воркере (без сети, не root, лимиты CPU/памяти/времени, `ffmpeg` с белым списком протоколов, свежие версии); приватный бакет, доступ по минимуму (api подписывает только `uploads/`, pipeline пишет `runs/` и читает оригиналы, у agent нет доступа к S3); шифрование диска хоста.
+**Uploads:** limits on size, duration and concurrent uploads; abort of unfinished multipart uploads after 2 days; type detected from content; validation and decoding in an isolated worker (no network, not root, CPU/memory/time limits, ffmpeg with a protocol allowlist, up-to-date versions); private bucket with least-privilege access (api signs only `uploads/`, pipeline writes `runs/` and reads originals, agent has no S3 access); host disk encryption.
 
-**БД:** роли с минимумом прав, `agent_ro` + `allowed_matches()`, `SECURITY DEFINER` с зафиксированным `search_path`, `statement_timeout` для агента, доступ только из внутренней сети, зашифрованные бэкапы с копией вне сервера и проверкой восстановления.
+**DB:** roles with minimal privileges, `agent_ro` + `allowed_matches()`, SECURITY DEFINER with a pinned `search_path`, `statement_timeout` for the agent, access only from the internal network, encrypted backups with an off-server copy and restore verification.
 
-**Агент/LLM:** вопрос недоверенный; инструменты только читают и ограничены матчем; **свободные тексты пользователя (названия матча/команд) в промпт не попадают** (LLM видит коды, имена подставляет код после генерации); egress контейнера agent только на хост LLM; нет исполнения кода и браузинга; вывод LLM показывается как простой текст; лимиты: длина вопроса (~500 символов), вопросов в минуту/сутки на субъекта, дневной бюджет токенов, автоотключение при скачке стоимости; к провайдеру только текст вопроса, коды, агрегаты; ключ LLM только в контейнере agent, не логируется.
+**Agent/LLM:** the question is untrusted; tools only read and are limited to the match; free-text user input (match/team names) never goes into the prompt (the LLM sees codes, and code substitutes names after generation); the agent container's egress goes only to the LLM host; no code execution or browsing; LLM output is displayed as plain text. Limits: question length (~500 characters), questions per minute/day per subject, daily token budget, automatic shutdown on a cost spike; only question text, codes and aggregates go to the provider; the LLM key is only in the agent container and is never logged.
 
-**Секреты и сборка:** `.env` вне git, docker secrets отдельно на сервис, `gitleaks` в pre-commit и CI; образы по digest, `trivy`, `pip-audit`, lock-файлы; веса моделей проверяются по `weights_sha256`, форматы `safetensors`/`weights_only` (не небезопасный pickle); контейнеры не root, без privileged, `cap_drop: ALL`, без docker-сокета; хост: файрвол, SSH по ключам, fail2ban, автообновления.
+**Secrets and build:** `.env` outside git, separate docker secrets per service, gitleaks in pre-commit and CI; images pinned by digest, trivy, pip-audit, lock files; model weights verified by `weights_sha256`, formats safetensors/weights_only, and no unsafe pickle; containers not root, no privileged mode, `cap_drop: ALL`, no docker socket; host: firewall, SSH keys only, fail2ban, automatic updates.
 
-**Логи и аудит:** логи без токенов и персональных данных (редактирование в proxy и приложении); таблица аудита действий администратора (создание/отзыв ссылок, удаление матча, активация прогона, правки), хранение 90 дней; алерты: всплеск 401/403, аномальные обращения по ссылке, рост стоимости LLM, зависшие стадии. Защита ресурсов: ≤3 одновременных прогона на субъекта, лимиты длины/размера видео, тайм-ауты стадий, free-лимит проверяется на сервере.
+**Logs and audit:** logs contain no tokens or personal data (redaction in proxy and app); audit table for admin actions (creating/revoking links, deleting a match, activating a run, corrections), retained 90 days; alerts: spike in 401/403, unusual link access, rising LLM cost, stalled stages. Resource protection: ≤3 concurrent runs per subject, video length/size limits, stage timeouts, free-tier limit enforced on the server.
 
-**Приватность:** лица не распознаём (биометрической идентификации нет, фиксируется в политике); **`core.consent_record`** заменяет флаги согласия в `match`: версия текста условий, кто принял, когда, область (съёмка / обработка / обучение), отдельно согласие законных представителей несовершеннолетних; обучение на видео только по отдельному явному согласию (по умолчанию нет), датасет берёт только такие матчи; удаление матча: каскад БД (включая `agent`), файлы через outbox с повторами, сброс кэшей и экспортов, отзыв ссылок, подтверждение «удалено»; бэкапы хранятся 30 дней, остаточное присутствие удалённых данных в них указывается в политике; публичная ссылка = раскрытие данных (предупреждение в интерфейсе, срок, отзыв).
+**Privacy:** faces are not recognized (no biometric identification; recorded in the policy); `core.consent_record` replaces the consent flags in `match`: version of the terms, who accepted, when, scope (filming / processing / training), and separately the consent of legal guardians of minors; training on video only with separate explicit consent (default: none), and the dataset takes only such matches; match deletion: DB cascade (including `agent`), files via outbox with retries, cache and export reset, link revocation, "deleted" confirmation; backups are kept 30 days, and the residual presence of deleted data in backups is stated in the policy; a public link is a data disclosure (warning in the UI, expiry, revocation).
 
-**Тесты безопасности (в наборе оценки):** матрица IDOR; агент не видит чужой матч (`allowed_matches()`); набор prompt-injection вопросов даёт отказ; фаззинг загрузок; сканирование секретов и зависимостей в CI; базовый ZAP против стенда. **Реагирование:** `docs/runbook.md` с командами: отозвать все ссылки, сменить админ-токен, сменить ключ LLM, восстановить БД из бэкапа.
+**Security tests (in the evaluation set):** IDOR matrix; agent cannot see a foreign match (`allowed_matches()`); a set of prompt-injection questions must be refused; upload fuzzing; secret and dependency scanning in CI; baseline ZAP scan against the test stand. **Incident response:** `docs/runbook.md` with commands: revoke all links, rotate the admin token, rotate the LLM key, restore the DB from backup.
 
-**Хостинг:** решение отложено; всё в контейнерах и S3-совместимом хранилище, чтобы можно было переехать. До пилота проверить правовые требования (по моим сведениям закон РК «О персональных данных и их защите» требует хранить базы с персональными данными граждан РК на серверах в РК; проверить у юриста/университета).
+**Hosting:** decision deferred; everything runs in containers and S3-compatible storage so it can be moved. Before the pilot, check legal requirements (to my knowledge, Kazakhstan's law "On Personal Data and Its Protection" requires databases with personal data of Kazakhstan citizens to be stored on servers in Kazakhstan; to be verified with a lawyer or the university).
 
-## Открытые вопросы (решаем по ходу)
-- Где хостить видео и базу (правовая сторона, до пилота).
-- Размер куска видео, число GPU, политика плохого видео (после замеров моделей).
-- Подтвердить: плагины спорта общим пакетом.
-- Нужны ли аккаунты к пилоту с тренерами.
-- Модель GPU и VRAM.
+## Open questions (to be resolved as we go)
+- Where to host video and the database (legal side, before the pilot).
+- Video chunk size, number of GPUs, bad-video policy (after measuring models).
+- To confirm: sport plugins as a shared package.
+- Whether accounts are needed for the pilot with coaches.
+- GPU model and VRAM.
 
-## Порядок реализации (когда перейдём к коду)
-1. Каркас: compose, схемы и миграции, роли БД, загрузка в S3, пайплайн-движок с mock-стадиями и SSE.
-2. Агент на mock-данных: инструменты, верификатор, набор вопросов.
-3. Реальные стадии CV за портами, Parquet, 2D-куски.
-4. Спорт-плагины, метрики, клипы, отчёт, экспорт.
-5. Модуль оценки, правки пользователя, приватность и удаление.
+## Implementation order (when we start coding)
+1. Skeleton: compose, schemas and migrations, DB roles, upload to S3, pipeline engine with mock stages and SSE.
+2. Agent on mock data: tools, verifier, question set.
+3. Real CV stages behind ports, Parquet, 2D chunks.
+4. Sport plugins, metrics, clips, report, export.
+5. Evaluation module, user corrections, privacy and deletion.
 
-## Проверка
-- `docker compose up` поднимает всё; тестовое видео проходит mock-стадии до `succeeded` с прогрессом в SSE.
-- Убить воркер посреди стадии: сторож перезапускает, готовые стадии не пересчитываются.
-- Повторный прогон берёт стадии из кэша; смена версии модели пересчитывает зависимые.
-- Агент: числа в ответе ⊆ результаты инструментов; отсутствие данных → «недостаточно данных»; роль `agent_ro` не может писать в `core`/`perception`.
-- Калибровка не удалась → `waiting_for_input` → ввод 4 точек → продолжение.
-- Удаление матча стирает данные в S3 и БД.
+## Verification
+- `docker compose up` brings up everything; a test video goes through the mock stages to `succeeded` with progress shown in SSE.
+- Kill a worker in the middle of a stage: the watchdog restarts it, and finished stages are not recomputed.
+- A repeated run takes stages from cache; a model version change recomputes the dependent stages.
+- Agent: numbers in the answer are a subset of the tool results; missing data gives "insufficient data"; role `agent_ro` cannot write to `core`/`perception`.
+- Calibration fails → `waiting_for_input` → input of 4 points → processing continues.
+- Deleting a match erases the data in S3 and DB.

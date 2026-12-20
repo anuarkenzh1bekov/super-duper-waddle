@@ -1,6 +1,6 @@
--- 0002_perception: машинные результаты (пишет cv-pipeline). FK только perception -> core.
+-- 0002_perception: machine results (written by cv-pipeline). FKs only from perception to core.
 
--- ---------- справочники (заполняются из спорт-плагинов при старте) ----------
+-- ---------- reference tables (filled from sport plugins at startup) ----------
 create table perception.model_version (
   id bigint generated always as identity primary key,
   kind text not null,
@@ -41,7 +41,7 @@ create table perception.sport_zone (
   primary key (sport, code)
 );
 
--- ---------- прогоны ----------
+-- ---------- runs ----------
 create table perception.run (
   id uuid primary key,
   match_id uuid not null references core.match (id) on delete cascade,
@@ -79,10 +79,10 @@ create table perception.stage_run (
                       'waiting_for_input', 'canceled')),
   gate text not null default 'ok' check (gate in ('ok', 'warning', 'waiting_for_input', 'failed')),
   queue text not null check (queue in ('cpu', 'gpu')),
-  -- attempt растёт при каждом взятии в работу и служит токеном ограждения (fencing):
-  -- поздний коммит устаревшего воркера не проходит
+  -- attempt grows on every claim and works as a fencing token:
+  -- a late commit from a stale worker is rejected
   attempt int not null default 0,
-  -- failures считает только настоящие сбои (ожидание ввода и перезапуск сторожем не считаются)
+  -- failures count only real failures (waiting for input and restarts by the watchdog do not count)
   failures int not null default 0,
   cache_key text,
   input_hashes jsonb not null default '{}',
@@ -103,7 +103,7 @@ create table perception.stage_run (
 create index stage_run_watch_idx on perception.stage_run (status, heartbeat_at);
 create index stage_run_cache_idx on perception.stage_run (stage, cache_key) where status = 'succeeded';
 
--- чекпоинты длинных стадий (detect): один кусок видео = одна запись
+-- checkpoints of long stages (detect): one video chunk is one row
 create table perception.stage_chunk (
   stage_run_id uuid not null references perception.stage_run (id) on delete cascade,
   chunk_no int not null,
@@ -116,7 +116,7 @@ create table perception.stage_chunk (
   primary key (stage_run_id, chunk_no)
 );
 
--- лог событий прогона: источник SSE (снимок + события с id больше последнего увиденного)
+-- run event log: the SSE source (snapshot plus events with id greater than the last one seen)
 create table perception.run_event (
   id bigint generated always as identity primary key,
   run_id uuid not null references perception.run (id) on delete cascade,
@@ -127,7 +127,7 @@ create table perception.run_event (
 );
 create index run_event_run_idx on perception.run_event (run_id, id);
 
--- активный прогон матча; пишется только функцией perception.activate_run
+-- active run of a match; written only by the perception.activate_run function
 create table perception.active_run (
   match_id uuid primary key references core.match (id) on delete cascade,
   run_id uuid not null references perception.run (id) on delete cascade,
@@ -135,7 +135,7 @@ create table perception.active_run (
   activated_at timestamptz not null default now()
 );
 
--- ---------- результаты прогона ----------
+-- ---------- run results ----------
 create table perception.calibration_segment (
   run_id uuid not null references perception.run (id) on delete cascade,
   seg_no int not null,
@@ -278,7 +278,7 @@ create table perception.clip_event (
   primary key (clip_id, event_id)
 );
 
--- состояние команды с шагом 1 с: для вопросов агента про компактность, линию обороны и т. п.
+-- team state at 1 s steps, for agent questions about compactness, the defensive line, etc.
 create table perception.team_state (
   run_id uuid not null references perception.run (id) on delete cascade,
   team_side text not null check (team_side in ('A', 'B')),

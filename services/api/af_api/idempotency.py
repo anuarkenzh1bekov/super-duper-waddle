@@ -1,4 +1,4 @@
-"""Idempotency-Key: повтор того же запроса возвращает сохранённый ответ."""
+"""Idempotency-Key: a repeated request returns the stored response."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Чтение отчёта: только через views ``read.*`` (область видимости задаёт принципал)."""
+"""Read reports: only through the ``read.*`` views (the principal sets the scope)."""
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ def timeline(match_id: uuid.UUID, request: Request, p: Principal = Depends(curre
 
 @router.get("/media")
 def media(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
-    """Пути к тяжёлым файлам активного прогона. Байты отдаёт proxy после проверки доступа."""
+    """Paths to the large files of the active run. The proxy serves the bytes after the access check."""
     with request.app.state.db.tx(p.scope) as conn:
         get_match_or_404(conn, p, match_id)
         ar = conn.execute("select run_id from perception.active_run where match_id=%s", [match_id]).fetchone()

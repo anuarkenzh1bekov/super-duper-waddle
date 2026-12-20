@@ -1,8 +1,8 @@
-"""Контракт спорт-плагина (минимальная версия каркаса).
+"""Sport plugin contract (minimal scaffold version).
 
-Плагин описывает вид спорта: площадку, типы событий и их атрибуты, метрики, зоны. Детекторы
-событий и тактика появятся вместе с реальными моделями; пока пайплайн использует манифест для
-наполнения справочников БД, а mock-стадии генерируют события из этого словаря.
+The plugin describes a sport: the playing area, event types and their attributes, metrics, and zones. Event
+detectors and tactics arrive together with real models. Until then the pipeline uses the manifest to
+fill the DB reference tables, and mock stages generate events from this dictionary.
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ class MetricDef:
     name: str
     unit: str = ""
     scopes: tuple[str, ...] = ("match",)
-    min_effect: float | None = None  # практически значимая разница (для вердикта агента)
+    min_effect: float | None = None  # practically significant difference (for the agent verdict)
     description_code: str | None = None
 
 
 @dataclass(frozen=True)
 class ZoneDef:
-    """Зона в долях площадки в системе «команда атакует вправо» (x: 0 своя линия ворот → 1 чужая)."""
+    """Zone as fractions of the playing area in the "team attacks right" frame (x: 0 own goal line to 1 opponent's goal line)."""
 
     code: str
     x: tuple[float, float]

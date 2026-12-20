@@ -1,4 +1,4 @@
-"""Фоновая очистка файлов удалённых матчей (``core.deletion_outbox``) с повторами."""
+"""Background cleanup of files for deleted matches (``core.deletion_outbox``), with retries."""
 
 from __future__ import annotations
 

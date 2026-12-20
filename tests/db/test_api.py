@@ -1,4 +1,4 @@
-"""API на реальной БД (роль api_rw) и S3 (moto): сквозные сценарии, IDOR, ссылки, загрузка."""
+"""API tests on a real DB (api_rw role) and S3 (moto): end-to-end flows, IDOR, share links, uploads."""
 
 import socket
 
@@ -101,12 +101,12 @@ def test_full_flow_upload_validate_process_report(env):
     assert c.get(f"/v1/matches/{mid}").json()["status"] == "draft"
     upload_id, asset_id = upload_video(env, mid)
     assert env.tasks.validated == [asset_id]
-    # повтор complete идемпотентен
+    # a repeated complete call is idempotent
     assert c.post(f"/v1/uploads/{upload_id}/complete",
                   json={"parts": [{"part_number": 1, "etag": "x"}]}).json()["asset_id"] == asset_id
     assert c.get(f"/v1/matches/{mid}").json()["status"] == "validating"
     assert c.post(f"/v1/matches/{mid}/uploads", json={"filename": "b.mp4", "size_bytes": 10}).json()["code"] == "conflict"
-    # воркер проверяет файл и стартует первый прогон
+    # the worker checks the file and starts the first run
     assert validate_asset(env.eng.db, env.eng.settings, MockProber(), asset_id) == "ready"
     m = c.get(f"/v1/matches/{mid}").json()
     assert m["status"] == "processing" and m["latest_run_id"]
@@ -119,7 +119,7 @@ def test_full_flow_upload_validate_process_report(env):
 
     s = c.get(f"/v1/matches/{mid}/summary").json()
     assert s["status"] == "ready" and s["confidence"] and s["match"]["teams"][0]["kit_color"] == "red"
-    assert "title" not in s["match"]  # названия не отдаются через read-контракт
+    assert "title" not in s["match"]  # titles are not exposed through the read contract
     p1 = c.get(f"/v1/matches/{mid}/events", params={"limit": 5}).json()
     assert len(p1["items"]) == 5 and p1["next"]
     p2 = c.get(f"/v1/matches/{mid}/events", params={"limit": 5, **p1["next"]}).json()
@@ -131,7 +131,7 @@ def test_full_flow_upload_validate_process_report(env):
     media = c.get(f"/v1/matches/{mid}/media").json()
     assert media["video"].startswith(f"/media/runs/{rid}/proxy/") and media["video"].endswith("proxy.mp4")
 
-    # правки: удалить, вернуть, добавить
+    # edits: remove, restore, add
     ev = p1["items"][0]
     eid = int(ev["event_ref"].split(":")[1])
     cid = c.post(f"/v1/matches/{mid}/corrections", json={"action": "delete", "target_id": eid}).json()["id"]
@@ -147,7 +147,7 @@ def test_full_flow_upload_validate_process_report(env):
                   "payload": {"t_ms": 1}}).status_code == 404
     assert c.get(f"/v1/matches/{mid}/corrections").json()["items"]
 
-    # SSE завершённого прогона: снимок и конец потока
+    # SSE of a finished run: snapshot and end of stream
     with c.stream("GET", f"/v1/runs/{rid}/events") as r:
         text = "".join(r.iter_text())
     assert "event: run.snapshot" in text and '"status": "succeeded"' in text
@@ -160,7 +160,7 @@ def test_upload_limits_and_broker_outage(env):
     c = env.client
     mid = new_match(env)
     assert c.post(f"/v1/matches/{mid}/uploads", json={"filename": "a", "size_bytes": 10**9}).status_code == 413
-    env.tasks.fail = True  # брокер недоступен: загрузка всё равно принимается, файл остаётся validating
+    env.tasks.fail = True  # broker is down: upload is still accepted, file stays validating
     _, asset_id = upload_video(env, mid)
     assert c.get(f"/v1/matches/{mid}").json()["videos"][0]["status"] == "validating"
     assert asset_id
@@ -200,13 +200,13 @@ def test_calibration_flow_through_api(env):
     assert run["status"] == "waiting_for_input"
     assert next(s for s in run["stages"] if s["stage"] == "calibrate")["needs_input"]["kind"] == "calibration"
     assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1, "points": [
-        {"image": [0, 0], "pitch": [0, 0]}] * 3}).status_code == 422  # меньше 4 точек
+        {"image": [0, 0], "pitch": [0, 0]}] * 3}).status_code == 422  # fewer than 4 points
     pts = [{"image": [i, i], "pitch": [i * 100, i * 50]} for i in range(4)]
     assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1000, "points": pts}).json()["resumed_runs"] == [rid]
     assert drive(env.eng, rid) == "succeeded"
     assert c.post(f"/v1/runs/{rid}/cancel").json()["code"] == "conflict"
     r2 = c.post(f"/v1/matches/{mid}/runs", json={}).json()["run_id"]
-    assert c.post(f"/v1/runs/{r2}/activate").json()["code"] == "run_not_activatable"  # ещё не завершён
+    assert c.post(f"/v1/runs/{r2}/activate").json()["code"] == "run_not_activatable"  # not finished yet
     assert c.post(f"/v1/runs/{r2}/cancel").status_code == 200
     drive(env.eng, rid)
     assert c.get(f"/v1/matches/{mid}").json()["active_run_id"] == rid
@@ -230,7 +230,7 @@ def test_share_link_lifecycle_and_idor_matrix(env):
     assert r.status_code == 303 and r.headers["location"] == f"http://front.test/matches/{m1}"
     assert token not in r.headers["location"] and "httponly" in r.headers["set-cookie"].lower()
 
-    # свой матч читается, чужой неотличим от несуществующего
+    # own match is readable, someone else's looks the same as a missing one
     for path in ("", "/summary", "/events", "/metrics", "/clips", "/tracks", "/timeline", "/media"):
         assert guest.get(f"/v1/matches/{m1}{path}").status_code == 200, path
         assert guest.get(f"/v1/matches/{m2}{path}").status_code == 404, path
@@ -244,7 +244,7 @@ def test_share_link_lifecycle_and_idor_matrix(env):
     assert guest.get(f"/v1/runs/{run2}").status_code == 404
     assert guest.get(f"/v1/runs/{run2}/events").status_code == 404
 
-    # только чтение
+    # read only
     assert guest.post(f"/v1/matches/{m1}/runs", json={}).status_code == 403
     assert guest.post(f"/v1/matches/{m1}/corrections", json={"action": "delete", "target_id": 1}).status_code == 403
     assert guest.post(f"/v1/matches/{m1}/share-links", json={}).status_code == 403
@@ -253,7 +253,7 @@ def test_share_link_lifecycle_and_idor_matrix(env):
     assert guest.post(f"/v1/runs/{run1}/cancel").status_code == 403
     assert guest.post("/v1/matches", json={"title": "x", "sport": "football", "consent": consent()}).status_code == 403
 
-    # проверка доступа к медиа для Caddy
+    # media access check for Caddy
     fwd = lambda m: {"x-forwarded-uri": f"/media/matches/{m}/video/x.bin"}  # noqa: E731
     assert guest.get("/internal/media-auth", headers=fwd(m1)).status_code == 200
     assert guest.get("/internal/media-auth", headers=fwd(m2)).status_code == 403
@@ -263,7 +263,7 @@ def test_share_link_lifecycle_and_idor_matrix(env):
     assert anon(env).get("/internal/media-auth", headers=fwd(m1)).status_code == 401
     assert admin.get("/internal/media-auth", headers=fwd(m2)).status_code == 200
 
-    # отзыв ссылки мгновенно закрывает доступ и удаляет сессии
+    # revoking a link closes access immediately and deletes sessions
     assert admin.delete(f"/v1/share-links/{link['id']}").status_code == 200
     assert guest.get(f"/v1/matches/{m1}").status_code == 401
     assert anon(env).get(f"/v1/shared/{token}", follow_redirects=False).json()["code"] == "share_link_invalid"
@@ -277,7 +277,7 @@ def test_expired_link_and_logout(env, pg):
     assert guest.get(f"/v1/shared/{link['token']}", follow_redirects=False).status_code == 303
     with psycopg.connect(pg("api_rw"), autocommit=True) as c:
         c.execute("update core.share_link set expires_at = now() - interval '1 day' where id=%s", [link["id"]])
-    assert guest.get(f"/v1/matches/{m}").status_code == 401  # существующая сессия тоже закрыта
+    assert guest.get(f"/v1/matches/{m}").status_code == 401  # an existing session is closed too
     assert anon(env).get(f"/v1/shared/{link['token']}", follow_redirects=False).status_code == 404
     assert admin.post("/v1/auth/logout").status_code == 200
     assert admin.get("/v1/auth/me").status_code == 401

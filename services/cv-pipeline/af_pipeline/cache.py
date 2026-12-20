@@ -1,8 +1,8 @@
-"""Ключ кэша стадии и повторное использование результатов внутри одного матча.
+"""Stage cache key and reuse of results within one match.
 
-Ключ = hash(имя стадии, версия реализации, output_hash прямых зависимостей, релевантная часть
-конфигурации, внешние входы вроде ручной калибровки). Хеши входов транзитивно покрывают всё, что
-было выше по графу.
+Key = hash(stage name, implementation version, output_hash of direct dependencies, relevant part of
+config, external inputs such as manual calibration). Input hashes transitively cover everything that
+is upstream in the graph.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def compute_cache_key(
 
 
 def find_hit(conn: psycopg.Connection, match_id: uuid.UUID | str, stage: str, key: str):
-    """Успешная стадия того же матча с тем же ключом (самая свежая)."""
+    """Successful stage of the same match with the same key (the most recent one)."""
     return conn.execute(
         "select s.id, s.artifact_prefix, s.output_hash, s.quality, s.gate"
         "  from perception.stage_run s join perception.run r on r.id = s.run_id"
@@ -47,7 +47,7 @@ def find_hit(conn: psycopg.Connection, match_id: uuid.UUID | str, stage: str, ke
 
 
 def load_files(store: ArtifactStore, prefix: str) -> dict[str, bytes]:
-    """Все файлы артефакта (по манифесту) для воспроизведения записей БД при попадании в кэш."""
+    """All artifact files (from the manifest) needed to replay DB writes on a cache hit."""
     manifest = json.loads(store.get(prefix + MANIFEST))
     return {name: store.get(prefix + name) for name in manifest["files"]}
 

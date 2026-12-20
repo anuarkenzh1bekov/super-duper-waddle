@@ -1,4 +1,4 @@
-"""Хеши: стабильный хеш структур (ключи кэша) и файлов."""
+"""Hashes: stable hash of structures (cache keys) and of files."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 
 def canonical_json(obj: Any) -> bytes:
-    """Детерминированная сериализация: сортировка ключей, без пробелов, UTF-8."""
+    """Deterministic serialization: sorted keys, no whitespace, UTF-8."""
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
     ).encode("utf-8")

@@ -1,4 +1,4 @@
-"""Помощники для тестов движка: прямой запуск диспетчера и раннера без Celery."""
+"""Engine test helpers: run the dispatcher and runner directly, without Celery."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def make_engine(pg, tmp_path, **overrides) -> Engine:
 
 
 def seed_match(pg, *, sport: str = "football", ready_video: bool = True) -> uuid.UUID:
-    """Матч с готовым видео, созданный ролью api_rw (как это делает API)."""
+    """Match with a ready video, created via the api_rw role (as the API does)."""
     import psycopg
 
     mid = new_id()
@@ -80,7 +80,7 @@ def stage_statuses(eng: Engine, run_id) -> dict[str, str]:
 
 
 def drive(eng: Engine, run_id, max_rounds: int = 200) -> str:
-    """Крутить диспетчер и раннер, пока есть работа. Возвращает итоговый статус прогона."""
+    """Run the dispatcher and runner while there is work. Returns the final run status."""
     eng.queued.clear()
     for _ in range(max_rounds):
         eng.disp.tick()

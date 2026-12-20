@@ -1,4 +1,4 @@
-"""Реестр реализаций стадий. Пока только mock; реальные модели подключатся тем же интерфейсом."""
+"""Registry of stage implementations. Only mock for now; real models will plug in through the same interface."""
 
 from __future__ import annotations
 

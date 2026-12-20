@@ -1,9 +1,9 @@
-"""Подключение к Postgres. Все сервисы работают через psycopg 3 с явным SQL (схема содержит
-views и функции, ORM тут только мешал бы).
+"""Postgres connection. All services use psycopg 3 with explicit SQL (the schema has
+views and functions, so an ORM would only get in the way).
 
-Область видимости матчей для ``read.*`` задаётся настройкой ``app.match_ids`` **локально для
-транзакции** (set_config(..., true)); сессионный SET не используется, потому что соединения
-из пула переиспользуются.
+The match scope for ``read.*`` is set by the ``app.match_ids`` setting, **local to the transaction**
+(set_config(..., true)). A session-level SET is not used because pooled connections are reused
+from the pool.
 """
 
 from __future__ import annotations
@@ -24,11 +24,11 @@ def connect(dsn: str, *, autocommit: bool = False) -> psycopg.Connection:
 
 
 def scope_value(match_ids: Iterable[uuid.UUID | str] | str | None) -> str:
-    """'*' = все матчи (только для доверенных ролей, см. read.is_wildcard()); None/пусто = ничего."""
+    """'*' = all matches (trusted roles only, see read.is_wildcard()); None/empty = none."""
     if match_ids is None:
         return ""
     if isinstance(match_ids, str):
-        return match_ids  # уже готовое значение, например '*'
+        return match_ids  # already a ready value, e.g. '*'
     return ",".join(str(m) for m in match_ids)
 
 
@@ -37,7 +37,7 @@ def set_scope(conn: psycopg.Connection, match_ids: Iterable[uuid.UUID | str] | s
 
 
 class Database:
-    """Тонкая обёртка над пулом соединений."""
+    """Thin wrapper around the connection pool."""
 
     def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10) -> None:
         self._pool = ConnectionPool(
@@ -58,7 +58,7 @@ class Database:
     def tx(
         self, scope: Iterable[uuid.UUID | str] | str | None = None
     ) -> Iterator[psycopg.Connection]:
-        """Транзакция: commit при выходе, rollback при исключении."""
+        """Transaction: commit on exit, rollback on exception."""
         with self._pool.connection() as conn:
             if scope is not None:
                 set_scope(conn, scope)

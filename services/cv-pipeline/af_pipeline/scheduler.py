@@ -1,4 +1,4 @@
-"""Процесс-планировщик: диспетчер + сторож + очистка удалённого в одном цикле."""
+"""Scheduler process: dispatcher, watchdog and deleted-match cleanup in one loop."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def main(interval: float = 2.0) -> None:
         try:
             disp.tick()
             now = time.monotonic()
-            if now - last_slow > 10:  # сторож и очистка реже диспетчера
+            if now - last_slow > 10:  # watchdog and cleanup run less often than the dispatcher
                 last_slow = now
                 swept = sweep(rt.db, rt.settings)
                 if any(swept.values()):
@@ -39,7 +39,7 @@ def main(interval: float = 2.0) -> None:
                 process_outbox(rt.db, rt.stores_for_cleanup())
                 prober = MockProber() if rt.settings.mock_stages else FfprobeProber(rt.s3)
                 sweep_stuck_validations(rt.db, rt.settings, prober)
-        except Exception:  # noqa: BLE001 — цикл не должен падать от временных сбоев
+        except Exception:  # noqa: BLE001 - the loop must survive transient failures
             log.exception("scheduler iteration failed")
         time.sleep(interval)
 

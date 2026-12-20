@@ -1,4 +1,4 @@
-"""Реестр спорт-плагинов и синхронизация справочников БД."""
+"""Sport plugin registry and sync of DB reference data."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def plugin_version() -> str:
 
 
 def sync_registry(conn: psycopg.Connection) -> None:
-    """Идемпотентно записать справочники в perception.* (вызывает пайплайн при старте)."""
+    """Idempotently write reference data into perception.* (the pipeline calls this on startup)."""
     for s in all_sports():
         for e in s.event_types:
             conn.execute(

@@ -1,8 +1,8 @@
-"""События прогона: пишутся пайплайном в ``perception.run_event``, читаются api для SSE.
+"""Run events: written by the pipeline to ``perception.run_event``, read by api for SSE.
 
-Лог событий с монотонным ``id`` решает проблему потерянных сообщений: клиент получает снимок
-состояния и затем все события с ``id`` больше последнего увиденного. Ничего не теряется при
-переподключении, и не нужно хранить историю в Redis.
+An event log with a monotonic ``id`` solves the lost-message problem: the client gets a state snapshot
+and then all events with an ``id`` greater than the last one it saw. Nothing is lost on
+reconnect, and no history needs to be stored in Redis.
 """
 
 from __future__ import annotations

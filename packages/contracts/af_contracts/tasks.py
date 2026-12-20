@@ -1,4 +1,4 @@
-"""Имена Celery-задач: общий контракт api ↔ cv-pipeline (api отправляет по имени, код не импортирует)."""
+"""Celery task names: shared contract between api and cv-pipeline (api sends by name, code does not import)."""
 
 TASK_VALIDATE_VIDEO = "af.validate_video"
 TASK_RUN_STAGE = "af.run_stage"

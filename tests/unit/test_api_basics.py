@@ -1,4 +1,4 @@
-"""Проверки API, которым не нужна БД: формат ошибок, CSRF, OpenAPI."""
+"""API checks that do not need a DB: error format, CSRF, OpenAPI."""
 
 import pytest
 from fastapi.testclient import TestClient

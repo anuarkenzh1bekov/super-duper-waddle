@@ -18,7 +18,7 @@ ADDABLE = EDITABLE | {"t_end_ms", "period_no", "attrs", "x2_cm", "y2_cm"}
 
 
 class CorrectionIn(BaseModel):
-    # в MVP правятся только события; правки треков и периодов появятся вместе с их пересчётом
+    # MVP only corrects events; track and period corrections come together with their recalculation
     target_kind: Literal["event"] = "event"
     action: Literal["delete", "edit", "add"]
     target_id: int | None = None

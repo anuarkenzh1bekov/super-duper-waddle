@@ -1,6 +1,6 @@
-# Единственная точка входа. Не проверялось в этом окружении (нет caddy/docker).
+# Single entry point. Not verified in this environment (no caddy/docker).
 {$AF_SITE_ADDRESS::80} {
-	# токен ссылки не должен попадать в логи
+	# the link token must not end up in logs
 	log {
 		format filter {
 			wrap json
@@ -19,16 +19,16 @@
 
 	handle /v1/* {
 		reverse_proxy api:8000 {
-			flush_interval -1   # SSE без буферизации
+			flush_interval -1   # SSE without buffering
 		}
 	}
 	handle /healthz {
 		reverse_proxy api:8000
 	}
 
-	# тяжёлые файлы: сначала проверка доступа в api, затем байты из MinIO (Range поддерживается)
+	# heavy files: access is checked in api first, then bytes come from MinIO (Range is supported)
 	handle /media/* {
-		# route сохраняет порядок директив: forward_auth обязан увидеть исходный URI до переписывания
+		# route keeps the directive order: forward_auth must see the original URI before it is rewritten
 		route {
 			forward_auth api:8000 {
 				uri /internal/media-auth

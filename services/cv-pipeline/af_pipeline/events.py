@@ -1,4 +1,4 @@
-"""Запись в журнал событий прогона (источник SSE)."""
+"""Writes to the run event journal (the SSE source)."""
 
 from __future__ import annotations
 

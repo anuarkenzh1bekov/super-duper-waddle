@@ -1,8 +1,8 @@
--- 0001_core: схемы и таблицы схемы core (человеческий ввод; пишет api).
--- Выполняется от роли af_owner (NOLOGIN, не суперпользователь). Принципы:
---   * один писатель на таблицу; чужие записи только через функции SECURITY DEFINER;
---   * внешние ключи идут только perception -> core (обратные ссылки без FK);
---   * в БД нет локализованных текстов: коды причин и параметры.
+-- 0001_core: schemas and tables of the core schema (human input, written by api).
+-- Runs as role af_owner (NOLOGIN, not a superuser). Principles:
+--   * one writer per table; other writers go only through SECURITY DEFINER functions;
+--   * foreign keys point only from perception to core (back references have no FK);
+--   * the DB stores no localized text, only reason codes and parameters.
 
 create schema core;
 create schema perception;
@@ -10,7 +10,7 @@ create schema agent;
 create schema eval;
 create schema read;
 
--- будущие функции af_owner не исполняются всеми подряд
+-- functions that af_owner creates later are not executable by everyone
 alter default privileges revoke execute on functions from public;
 
 create table core.sport (
@@ -30,7 +30,7 @@ create table core.match (
 );
 create index match_created_idx on core.match (created_at desc);
 
--- согласие: версия условий, кто, когда, область, законные представители
+-- consent: terms version, who accepted, when, scope, legal guardians
 create table core.consent_record (
   id bigint generated always as identity primary key,
   match_id uuid not null references core.match (id) on delete cascade,
@@ -53,7 +53,7 @@ create table core.match_team (
   gk_kit_color text,
   primary key (match_id, side)
 );
--- не более одной «нашей» команды в матче
+-- at most one "ours" team per match
 create unique index match_team_ours_uniq on core.match_team (match_id) where is_ours;
 
 create table core.video_asset (
@@ -95,7 +95,7 @@ create table core.upload_session (
 );
 create index upload_session_match_idx on core.upload_session (match_id);
 
--- ручная калибровка: то, что тренер кликнул на кадре
+-- manual calibration: the points the coach clicked on a frame
 create table core.manual_calibration (
   id bigint generated always as identity primary key,
   match_id uuid not null references core.match (id) on delete cascade,
@@ -106,7 +106,7 @@ create table core.manual_calibration (
 );
 create index manual_calibration_match_idx on core.manual_calibration (match_id, id desc);
 
--- периоды, заданные вручную (тайм, партия), и направление атаки команды A
+-- periods set by hand (half, set, extra) and the attack direction of team A
 create table core.match_period (
   match_id uuid not null references core.match (id) on delete cascade,
   period_no int not null check (period_no > 0),
@@ -118,8 +118,8 @@ create table core.match_period (
   primary key (match_id, period_no)
 );
 
--- правки пользователя. Откат = reverted_at (ничего не удаляем: история и датасет дообучения).
--- run_id/target_id без FK: ссылаются на perception, а FK допустим только в сторону core.
+-- user corrections. Revert = set reverted_at. Nothing is deleted: the history and the fine-tuning dataset depend on it.
+-- run_id and target_id have no FK: they reference perception, and FKs are allowed only toward core.
 create table core.correction (
   id bigint generated always as identity primary key,
   match_id uuid not null references core.match (id) on delete cascade,
@@ -152,7 +152,7 @@ create table core.share_link (
 );
 create index share_link_match_idx on core.share_link (match_id);
 
--- серверные сессии: в cookie лежит случайный идентификатор, в БД только его хеш
+-- server-side sessions: the cookie holds a random id, the DB stores only its hash
 create table core.session (
   id_hash text primary key,
   kind text not null check (kind in ('admin', 'share')),
@@ -176,7 +176,7 @@ create table core.idempotency_key (
   primary key (principal, key, endpoint)
 );
 
--- удаление файлов из S3 с повторами (матч в БД удаляется сразу, файлы чистит фоновая задача)
+-- S3 file deletion with retries (the match row is deleted at once, a background job removes the files)
 create table core.deletion_outbox (
   id bigint generated always as identity primary key,
   match_id uuid not null,

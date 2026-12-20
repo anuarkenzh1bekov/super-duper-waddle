@@ -1,12 +1,12 @@
-"""Накат миграций: одна общая линейная история SQL-файлов ``infra/migrations/versions``.
+"""Apply migrations: one shared linear history of SQL files in ``infra/migrations/versions``.
 
-Отличие от первоначального плана (Alembic): миграции состоят из чистого SQL (схемы, views,
-функции, права), и тащить ради этого SQLAlchemy смысла нет. Принципы те же: одна история,
-контейнер ``migrate`` перед стартом сервисов, версии учитываются в таблице.
+Unlike the original plan (Alembic), migrations are plain SQL (schemas, views,
+functions, grants), so pulling in SQLAlchemy for them makes no sense. The principles are the same: one history,
+the ``migrate`` container runs before the services start, and versions are tracked in a table.
 
-Запускать нужно под ролью, которая может ``SET ROLE af_owner`` (суперпользователь или владелец
-кластера): объекты создаются от имени ``af_owner`` (NOLOGIN, не суперпользователь), поэтому
-функции SECURITY DEFINER исполняются без лишних привилегий.
+Run it as a role that can ``SET ROLE af_owner`` (a superuser or the cluster owner). Objects are
+created as ``af_owner`` (NOLOGIN, not a superuser), so SECURITY DEFINER functions run
+without extra privileges.
 """
 
 from __future__ import annotations
@@ -27,15 +27,15 @@ def default_migrations_dir() -> Path:
     env = os.environ.get("AF_MIGRATIONS_DIR")
     if env:
         return Path(env)
-    # .../packages/common/af_common/migrate.py -> корень репозитория -> infra/migrations/versions
+    # .../packages/common/af_common/migrate.py -> repo root -> infra/migrations/versions
     return Path(__file__).resolve().parents[3] / "infra" / "migrations" / "versions"
 
 
 def ensure_roles(conn: psycopg.Connection, passwords: dict[str, str] | None = None) -> None:
-    """Роли общие для кластера, поэтому создаются идемпотентно вне миграций.
+    """Roles are cluster-wide, so they are created idempotently outside migrations.
 
-    ``conn`` должен быть в autocommit. Пароль задаётся, только если передан явно; без пароля
-    роль создаётся с LOGIN (для trust-аутентификации в тестах и локально).
+    ``conn`` must be in autocommit. The password is set only when passed explicitly. Without a password
+    the role is created with LOGIN (for trust authentication in tests and locally).
     """
     passwords = passwords or {}
     existing = {r[0] for r in conn.execute("select rolname from pg_roles").fetchall()}
@@ -73,7 +73,7 @@ def migrate(
     passwords: dict[str, str] | None = None,
     migrations_dir: Path | None = None,
 ) -> list[str]:
-    """Применить новые миграции. Возвращает список применённых версий."""
+    """Apply new migrations. Returns the list of applied versions."""
     directory = migrations_dir or default_migrations_dir()
     files = sorted(directory.glob("*.sql"))
     if not files:
@@ -94,7 +94,7 @@ def migrate(
                     sql.Identifier(dbname), sql.Identifier(role)
                 )
             )
-        # PUBLIC не должен ничего создавать в public-схеме
+        # PUBLIC must not create anything in the public schema
         conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
         done = applied_versions(conn)
         for path in files:
@@ -103,7 +103,7 @@ def migrate(
                 continue
             with conn.transaction():
                 conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(OWNER_ROLE)))
-                # без параметров psycopg использует простой протокол: можно несколько команд
+                # psycopg uses the simple protocol without parameters, so several statements can run in one call
                 conn.execute(path.read_text(encoding="utf-8"))
                 conn.execute("RESET ROLE")
                 conn.execute(

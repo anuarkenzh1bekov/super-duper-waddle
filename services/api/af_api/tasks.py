@@ -1,4 +1,4 @@
-"""Отправка задач пайплайну по имени (код пайплайна api не импортирует)."""
+"""Send tasks to the pipeline by name (the api code does not import pipeline code)."""
 
 from __future__ import annotations
 

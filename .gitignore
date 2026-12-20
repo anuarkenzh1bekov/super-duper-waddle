@@ -1,4 +1,4 @@
-# Продуктовый план и любые PDF не хранятся в репозитории
+# Product plan and any PDFs are not stored in the repo
 *.pdf
 
 # Python
@@ -12,7 +12,7 @@ __pycache__/
 build/
 dist/
 
-# Локальное окружение и секреты
+# Local environment and secrets
 .env
 .env.*
 !.env.example
@@ -20,9 +20,9 @@ secrets/
 *.pem
 *.key
 
-# Локальные кэши и встроенные бинарники (Postgres для тестов и т.п.)
+# Local caches and bundled binaries (Postgres for tests, etc.)
 .cache/
 
-# Данные разработки
+# Development data
 data/
 *.log

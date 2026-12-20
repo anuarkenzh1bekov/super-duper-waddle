@@ -29,7 +29,7 @@ def test_waiting_calibration_blocks_only_dependents():
     st.update(probe="succeeded", proxy="succeeded", calibrate="waiting_for_input", detect="succeeded")
     assert ready_stages(st) == ["track"]
     st.update(track="succeeded", teams="succeeded")
-    assert ready_stages(st) == []  # game_state ждёт калибровку
+    assert ready_stages(st) == []  # game_state waits for calibration
     assert "game_state" in downstream_of("calibrate")
     assert "detect" not in downstream_of("calibrate")
 
@@ -46,4 +46,4 @@ def test_unknown_dependency_is_rejected(monkeypatch):
     monkeypatch.setattr(stages, "_DEFS", (bad,))
     with pytest.raises(ValueError):
         stages.validate_graph()
-    assert STAGE_DEFS  # исходный словарь не затронут
+    assert STAGE_DEFS  # the original dict is untouched

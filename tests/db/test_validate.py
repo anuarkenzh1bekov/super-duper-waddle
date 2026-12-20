@@ -21,7 +21,7 @@ def test_valid_video_becomes_ready_and_first_run_starts(pg, tmp_path):
     mid = seed_match(pg, ready_video=False)
     aid = add_asset(pg, mid)
     assert validate_asset(eng.db, eng.settings, MockProber(), str(aid)) == "ready"
-    assert validate_asset(eng.db, eng.settings, MockProber(), str(aid)) == "ready"  # повторная доставка
+    assert validate_asset(eng.db, eng.settings, MockProber(), str(aid)) == "ready"  # redelivery
     with eng.db.tx() as conn:
         assert conn.execute("select count(*) n from perception.run where match_id=%s", [mid]).fetchone()["n"] == 1
         a = conn.execute("select status, width, codec from core.video_asset where id=%s", [aid]).fetchone()

@@ -1,7 +1,7 @@
--- 0003_read: контракт чтения. Все views фильтруют по read.allowed_matches() (настройка сессии
--- app.match_ids, задаётся локально для транзакции) и закрыты по умолчанию: пустая или
--- незаданная настройка = ни одного матча. Подстановочный знак '*' работает только для
--- доверенных ролей (read.is_wildcard()), агент его использовать не может.
+-- 0003_read: the read contract. All views filter by read.allowed_matches() (session setting
+-- app.match_ids, set locally per transaction) and are closed by default: an empty or unset
+-- setting means no matches. The "*" wildcard works only for trusted roles (read.is_wildcard()),
+-- and the agent cannot use it.
 
 create function read.allowed_matches() returns uuid[]
 language sql stable
@@ -21,7 +21,7 @@ as $$
      and coalesce(current_setting('app.match_ids', true), '') = '*'
 $$;
 
--- ---------- справочники (без привязки к матчу) ----------
+-- ---------- reference data (not tied to a match) ----------
 create view read.sport_event_types as
   select sport, code, kind, participant_roles, attrs_schema from perception.sport_event_type;
 
@@ -31,7 +31,7 @@ create view read.metric_defs as
 create view read.sport_zones as
   select sport, code, polygon, relative_to_attack from perception.sport_zone;
 
--- ---------- контекст матча (без названий: свободные тексты в LLM не попадают) ----------
+-- ---------- match context (no names: free-text fields never reach the LLM) ----------
 create view read.match_context with (security_barrier = true) as
 select
   m.id as match_id,
@@ -47,7 +47,7 @@ from core.match m
 left join perception.active_run ar on ar.match_id = m.id
 where read.is_wildcard() or m.id = any (read.allowed_matches());
 
--- статус матча вычисляется из видео и прогонов: пайплайн в core ничего не пишет
+-- match status is computed from videos and runs: the pipeline writes nothing to core
 create view read.match_status with (security_barrier = true) as
 select
   m.id as match_id,
@@ -75,7 +75,7 @@ left join lateral (
 ) lr on true
 where read.is_wildcard() or m.id = any (read.allowed_matches());
 
--- периоды: ручные важнее автоматических
+-- periods: manual rows take precedence over automatic ones
 create view read.periods_effective with (security_barrier = true) as
 select
   m.id as match_id,
@@ -99,13 +99,13 @@ join lateral (
 ) p on true
 where read.is_wildcard() or m.id = any (read.allowed_matches());
 
--- ---------- события активного прогона с наложенными правками ----------
+-- ---------- events of the active run with corrections applied ----------
 create view read.events_effective with (security_barrier = true) as
 with ar as (
   select match_id, run_id from perception.active_run
 ),
 last_corr as (
-  -- последняя непогашенная правка на каждое событие
+  -- last unreverted correction per event
   select distinct on (c.target_id) c.target_id, c.action, c.payload
   from core.correction c
   join ar on ar.match_id = c.match_id and ar.run_id = c.run_id
@@ -142,7 +142,7 @@ base as (
   where lc.action is distinct from 'delete'
 ),
 added as (
-  -- события, добавленные тренером вручную
+  -- events added by the coach by hand
   select
     'c:' || c.id::text as event_ref,
     null::bigint as event_id,
@@ -178,7 +178,7 @@ u as (
 )
 select
   u.*,
-  -- координаты, приведённые к направлению атаки команды (всегда «атакует вправо»)
+  -- coordinates converted to the attack direction of the team (always normalized to attacking right)
   case
     when u.x_cm is null or u.team_side is null then u.x_cm
     when (u.team_side = 'A') = (coalesce(pe.side_a_attacks, '+x') = '+x') then u.x_cm
@@ -239,7 +239,7 @@ from perception.team_state ts
 join perception.active_run ar on ar.run_id = ts.run_id
 where read.is_wildcard() or ar.match_id = any (read.allowed_matches());
 
--- качество распознавания по типам событий: для оговорок о точности в ответах агента
+-- detection quality by event type, for accuracy caveats in the agent answers
 create view read.confidence_summary with (security_barrier = true) as
 select
   match_id,

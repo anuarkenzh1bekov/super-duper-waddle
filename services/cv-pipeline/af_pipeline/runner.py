@@ -1,9 +1,9 @@
-"""Раннер стадии: взять в работу, исполнить, зафиксировать результат.
+"""Stage runner: claim the stage, execute it, commit the result.
 
-Ограждение (fencing): каждый переход стадии — compare-and-set по ``(status, attempt)``.
-``attempt`` растёт при каждом взятии в работу, поэтому «зомби»-воркер, которого сторож уже
-заменил, не может ни обновить heartbeat, ни зафиксировать результат. Точка фиксации — CAS в БД;
-файлы в S3 пишутся в префикс своей попытки и без CAS ничего не значат.
+Fencing: every stage transition is a compare-and-set on ``(status, attempt)``.
+``attempt`` grows on every claim, so a zombie worker that the watchdog has already
+replaced cannot update its heartbeat or commit a result. The commit point is the CAS in the DB;
+files in S3 are written under the attempt's own prefix and mean nothing without the CAS.
 """
 
 from __future__ import annotations
@@ -43,9 +43,9 @@ class StageRunner:
         self.db, self.store, self.settings, self.impls = db, store, settings, impls
         self.worker_id = worker_id or f"{socket.gethostname()}:{id(self):x}"
 
-    # ------------------------------------------------------------------ вход
+    # ------------------------------------------------------------------ entry
     def run_stage(self, stage_run_id: str) -> str:
-        """Вернуть исход: skipped | succeeded | waiting_for_input | retry | failed | fenced."""
+        """Return the outcome: skipped | succeeded | waiting_for_input | retry | failed | fenced."""
         claimed = self._claim(stage_run_id)
         if claimed is None:
             return "skipped"
@@ -79,7 +79,7 @@ class StageRunner:
             stop_hb.set()
             hb.join(timeout=5)
 
-    # ------------------------------------------------------------------ взять в работу
+    # ------------------------------------------------------------------ claim
     def _claim(self, stage_run_id: str):
         with self.db.tx() as conn:
             sr = conn.execute(
@@ -124,10 +124,10 @@ class StageRunner:
                     if progress["value"] - last_emitted >= 0.05:
                         last_emitted = progress["value"]
                         emit(conn, run_id, "stage.progress", stage, {"progress": round(last_emitted, 3)})
-            except Exception:  # noqa: BLE001 — временный сбой БД: попробуем на следующем такте
+            except Exception:  # noqa: BLE001 - transient DB failure, retry on the next tick
                 log.exception("heartbeat failed")
 
-    # ------------------------------------------------------------------ исходы
+    # ------------------------------------------------------------------ outcomes
     def _finish(self, sr: dict, attempt: int, impl: StageImpl, ctx: StageContext, result: StageResult) -> str:
         if result.gate == Gate.WAITING_FOR_INPUT:
             with self.db.tx() as conn:
@@ -147,7 +147,7 @@ class StageRunner:
         output_hash = commit_files(self.store, prefix, result.files,
                                    meta={"stage": sr["stage"], "attempt": attempt, "version": impl.version})
         ops = impl.build_db_ops(ctx.run, ctx.match, result.files) if impl.db_outputs else None
-        with self.db.tx() as conn:  # CAS и записи результата — в одной транзакции
+        with self.db.tx() as conn:  # CAS and result writes go in one transaction
             ok = conn.execute(
                 "update perception.stage_run s set status='succeeded', gate=%s, artifact_prefix=%s,"
                 " output_hash=%s, quality=%s, progress=1, finished_at=now(), error=null, needs_input=null"

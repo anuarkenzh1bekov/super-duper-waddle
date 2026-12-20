@@ -1,5 +1,5 @@
-"""Структурные JSON-логи с контекстом (run_id, stage, match_id). Токены и персональные данные
-в логи не пишем: поля с такими именами вырезаются на уровне форматтера."""
+"""Structured JSON logs with context (run_id, stage, match_id). Tokens and personal data
+are not logged: fields with such names are stripped in the formatter."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _STD = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message",
 
 
 def bind(**kwargs: Any) -> contextvars.Token:
-    """Добавить поля в контекст логов; вернуть токен для сброса."""
+    """Add fields to the log context; return a token for resetting it."""
     return _ctx.set({**_ctx.get(), **{k: str(v) for k, v in kwargs.items() if v is not None}})
 
 

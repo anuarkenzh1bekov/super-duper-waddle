@@ -1,8 +1,8 @@
-"""Конфигурация прогона: значения по умолчанию + переопределения из ``run.config``.
+"""Run configuration: defaults plus overrides from ``run.config``.
 
-В ``run.config`` хранится только то, что задали явно (плюс ``source``: отпечаток исходного
-видео). Эффективная конфигурация собирается здесь, а в ключ кэша стадии попадают только те
-ключи, которые стадия объявила (``config_keys``): смена ``chunk_ms`` не должна пересчитывать
+``run.config`` stores only what was set explicitly (plus ``source``: a fingerprint of the source
+video). The effective config is built here. Only the keys the stage declares (``config_keys``)
+go into the cache key. Changing ``chunk_ms`` must not force a recalculation of
 ``events``.
 """
 
@@ -19,10 +19,10 @@ DEFAULTS: dict[str, Any] = {
     "chunk_ms": 120_000,
     "mock": {
         "duration_ms": 600_000,
-        "seed": None,  # None = выводится из id матча (детерминированно)
+        "seed": None,  # None = derived from the match id (deterministic)
         "calibration": "auto",  # auto | needs_input
-        "fail": None,  # {"stage": "teams", "times": 1}: имитация сбоя для тестов
-        "players_per_team": None,  # None = по виду спорта
+        "fail": None,  # {"stage": "teams", "times": 1}: simulated failure for tests
+        "players_per_team": None,  # None = depends on the sport
     },
 }
 

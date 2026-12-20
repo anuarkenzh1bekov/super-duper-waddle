@@ -1,8 +1,8 @@
-"""Проверка загруженного видео в воркере (статус ``validating`` → ``ready`` / ``rejected``).
+"""Validates an uploaded video in the worker (status ``validating`` → ``ready`` / ``rejected``).
 
-Файл пользователя недоверенный: ffprobe запускается без оболочки, с белым списком протоколов
-(только https/http к presigned-ссылке) и тайм-аутом. После успешной проверки у матча без прогонов
-автоматически создаётся первый прогон.
+The uploaded file is untrusted: ffprobe runs without a shell, with an allowlist of protocols
+(only https/http to a presigned URL) and a timeout. After a successful check, a match with no runs
+gets its first run created automatically.
 """
 
 from __future__ import annotations
@@ -27,12 +27,12 @@ log = logging.getLogger("af.validate")
 
 class Prober(Protocol):
     def probe(self, asset: dict[str, Any]) -> dict[str, Any]:
-        """duration_ms, fps, width, height, codec, is_vfr, has_video; исключение = нечитаемый файл."""
+        """duration_ms, fps, width, height, codec, is_vfr, has_video; an exception means the file is unreadable."""
 
 
 @dataclass
 class MockProber:
-    """Заглушка: возвращает заданные характеристики (по умолчанию нормальный 1080p-матч)."""
+    """Stub: returns the given characteristics (by default, a normal 1080p match)."""
 
     result: dict[str, Any] = field(default_factory=lambda: {
         "duration_ms": 600_000, "fps": 25.0, "width": 1920, "height": 1080,
@@ -51,7 +51,7 @@ class FfprobeProber:
 
     def probe(self, asset: dict[str, Any]) -> dict[str, Any]:
         url = self.s3.presign_get(asset["s3_key"], ttl=600)
-        out = subprocess.run(  # noqa: S603 — аргументы списком, без shell
+        out = subprocess.run(  # noqa: S603 - arguments passed as a list, no shell
             ["ffprobe", "-v", "error", "-protocol_whitelist", "https,http,tcp,tls,crypto",
              "-print_format", "json", "-show_streams", "-show_format", url],
             capture_output=True, timeout=self.timeout, check=True, text=True).stdout
@@ -76,7 +76,7 @@ class FfprobeProber:
 
 
 def decide(probe: dict[str, Any], size_bytes: int, s: Settings) -> tuple[bool, str | None, list[dict]]:
-    """Чистая функция решения: (ok, reject_code, warnings)."""
+    """Pure decision function: (ok, reject_code, warnings)."""
     if size_bytes > s.max_upload_bytes:
         return False, RejectCode.TOO_LARGE, []
     if not probe.get("has_video"):
@@ -100,18 +100,18 @@ def decide(probe: dict[str, Any], size_bytes: int, s: Settings) -> tuple[bool, s
 
 
 def validate_asset(db: Database, settings: Settings, prober: Prober, asset_id: str) -> str:
-    """Проверить файл, записать итог и при необходимости запустить первый прогон. Возвращает статус."""
+    """Check the file, record the result, and start the first run if needed. Returns the status."""
     with db.tx() as conn:
         asset = conn.execute("select * from core.video_asset where id=%s", [asset_id]).fetchone()
     if asset is None:
         return "missing"
     if asset["status"] != "validating":
-        return asset["status"]  # повторная доставка задачи
+        return asset["status"]  # task redelivered
 
     try:
         probe = prober.probe(asset)
         ok, reject, warnings = decide(probe, asset["size_bytes"], settings)
-    except Exception:  # noqa: BLE001 — недоверенный файл может сломать что угодно
+    except Exception:  # noqa: BLE001 - an untrusted file can break anything
         log.warning("probe failed", exc_info=True, extra={"asset_id": str(asset_id)})
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
 
@@ -129,7 +129,7 @@ def validate_asset(db: Database, settings: Settings, prober: Prober, asset_id: s
 
 
 def sweep_stuck_validations(db: Database, settings: Settings, prober: Prober, older_than_seconds: int = 300) -> int:
-    """Страховка на случай потерянной задачи проверки: файлы в ``validating`` дольше порога."""
+    """Safety net for a lost validation task: files stuck in ``validating`` longer than the threshold."""
     with db.tx() as conn:
         ids = [r["id"] for r in conn.execute(
             "select id from core.video_asset where status='validating'"

@@ -1,10 +1,10 @@
--- 0004_functions_grants: функции-«ворота» (SECURITY DEFINER) и права ролей.
--- Владелец функций af_owner: NOLOGIN и не суперпользователь. На каждой функции зафиксирован
--- search_path, все объекты указаны с именем схемы; EXECUTE у PUBLIC отозван и выдан явно.
+-- 0004_functions_grants: gate functions (SECURITY DEFINER) and role privileges.
+-- Function owner af_owner: NOLOGIN, not a superuser. Each function pins its search_path and
+-- schema-qualifies all objects. EXECUTE is revoked from PUBLIC and granted explicitly.
 --
--- Коды ошибок (SQLSTATE), которые превращаются в коды API:
---   AF001 not found, AF002 нет готового видео, AF003 слишком много активных прогонов,
---   AF004 прогон нельзя активировать, AF005 неверный аргумент.
+-- SQLSTATE codes that the API maps to its own error codes:
+--   AF001 not found, AF002 no ready video, AF003 too many active runs,
+--   AF004 run cannot be activated, AF005 invalid argument.
 
 -- ---------- core.delete_match ----------
 create function core.delete_match(p_match_id uuid, p_actor text default null)
@@ -31,13 +31,13 @@ begin
   values (coalesce(p_actor, 'unknown'), 'match.delete', p_match_id,
           jsonb_build_object('prefixes', v_prefixes));
 
-  -- каскад по match_id удаляет всё в core и perception; таблицы agent.* добавятся позже
+  -- the cascade on match_id deletes everything in core and perception; agent.* tables will be added later
   delete from core.match where id = p_match_id;
   return cardinality(v_prefixes);
 end
 $$;
 
--- ---------- core.finish_validation (вызывает воркер проверки видео) ----------
+-- ---------- core.finish_validation (called by the video validation worker) ----------
 create function core.finish_validation(
   p_asset_id uuid,
   p_ok boolean,
@@ -65,7 +65,7 @@ begin
          sha256 = coalesce(p_probe ->> 'sha256', sha256)
    where id = p_asset_id and status = 'validating'
   returning match_id into v_match;
-  -- повторный вызов (статус уже не validating) ничего не меняет и возвращает null
+  -- a repeated call (status is no longer validating) changes nothing and returns null
   return v_match;
 end
 $$;
@@ -143,7 +143,7 @@ begin
                   where id = p_run_id and match_id = p_match_id and status = 'succeeded') then
     raise exception 'run cannot be activated' using errcode = 'AF004';
   end if;
-  -- автоматическая активация только для первого успешного прогона матча
+  -- automatic activation only for the first successful run of a match
   if p_mode = 'auto' and exists (select 1 from perception.active_run where match_id = p_match_id) then
     return false;
   end if;
@@ -160,7 +160,7 @@ end
 $$;
 
 -- ---------- perception.provide_input ----------
--- Пользователь дал недостающие данные (ручная калибровка): стадия снова становится pending.
+-- The user supplied the missing data (manual calibration): the stage becomes pending again.
 create function perception.provide_input(p_run_id uuid, p_stage text)
 returns boolean
 language plpgsql
@@ -202,7 +202,7 @@ begin
   if v_rows = 0 then
     return false;
   end if;
-  -- выполняющиеся стадии остановятся сами: их коммит не пройдёт (статус уже не running)
+  -- running stages stop on their own: their commit fails because the status is no longer running
   update perception.stage_run set status = 'canceled'
    where run_id = p_run_id and status in ('pending', 'queued', 'running', 'waiting_for_input');
   insert into perception.run_event (run_id, kind, payload)
@@ -211,7 +211,7 @@ begin
 end
 $$;
 
--- ---------- права на функции ----------
+-- ---------- function privileges ----------
 revoke all on function core.delete_match(uuid, text) from public;
 revoke all on function core.finish_validation(uuid, boolean, jsonb, text, jsonb) from public;
 revoke all on function perception.create_run(uuid, uuid, text, text, jsonb, text, text[], text[],
@@ -221,19 +221,19 @@ revoke all on function perception.provide_input(uuid, text) from public;
 revoke all on function perception.cancel_run(uuid) from public;
 revoke all on function read.allowed_matches() from public;
 revoke all on function read.is_wildcard() from public;
--- Функции, вызываемые внутри views, проверяются по правам *читающего* пользователя (не владельца
--- view), поэтому EXECUTE нужен каждой роли, читающей read.*. metrics_ro read.* не читает.
+-- Functions called inside views are checked against the privileges of the reading user.
+-- So every role that reads read.* needs EXECUTE. metrics_ro does not read read.*.
 grant usage on schema read to api_rw, agent_ro, eval_rw;
 grant execute on function read.allowed_matches(), read.is_wildcard() to api_rw, agent_ro, eval_rw;
 
--- ---------- права на схемы и таблицы ----------
+-- ---------- schema and table privileges ----------
 revoke all on schema core, perception, agent, eval, read from public;
 
--- api_rw: пишет core; читает read.*, прогресс прогонов, агентскую историю
+-- api_rw: writes core; reads read.*, run progress and agent history
 grant usage on schema core, perception, read, agent to api_rw;
 grant select, insert, update, delete on all tables in schema core to api_rw;
-revoke delete on core.match from api_rw;           -- матч удаляется только через core.delete_match
-revoke all on core.deletion_outbox from api_rw;     -- outbox обслуживает пайплайн
+revoke delete on core.match from api_rw;           -- match is deleted only through core.delete_match
+revoke all on core.deletion_outbox from api_rw;     -- the outbox is handled by the pipeline
 revoke all on core.audit_log from api_rw;
 grant select, insert on core.audit_log to api_rw;
 grant usage, select on all sequences in schema core to api_rw;
@@ -248,10 +248,10 @@ grant execute on function
   perception.cancel_run(uuid)
 to api_rw;
 
--- pipeline_rw: пишет perception; читает нужное из core; чистит outbox
+-- pipeline_rw: writes perception; reads what it needs from core; cleans the outbox
 grant usage on schema core, perception to pipeline_rw;
 grant select, insert, update, delete on all tables in schema perception to pipeline_rw;
-revoke insert, update, delete on perception.active_run from pipeline_rw;  -- только через функцию
+revoke insert, update, delete on perception.active_run from pipeline_rw;  -- only through the activate_run function
 grant usage, select on all sequences in schema perception to pipeline_rw;
 grant select on core.sport, core.match, core.match_team, core.video_asset,
   core.manual_calibration, core.match_period, core.correction to pipeline_rw;
@@ -263,16 +263,16 @@ grant execute on function
   perception.cancel_run(uuid)
 to pipeline_rw;
 
--- agent_ro: только views схемы read; пишет только в agent.* (таблицы появятся позже)
+-- agent_ro: only the read schema views; writes only to agent.* (tables will be added later)
 grant usage on schema read, agent to agent_ro;
 grant select on all tables in schema read to agent_ro;
 
--- eval_rw: читает результаты, пишет в eval
+-- eval_rw: reads results, writes to eval
 grant usage on schema perception, read, eval to eval_rw;
 grant select on all tables in schema perception to eval_rw;
 grant select on all tables in schema read to eval_rw;
 grant all on all tables in schema eval to eval_rw;
 
--- metrics_ro: сводки для Grafana
+-- metrics_ro: summaries for Grafana
 grant usage on schema perception to metrics_ro;
 grant select on perception.run, perception.stage_run to metrics_ro;

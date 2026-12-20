@@ -1,5 +1,5 @@
-"""Токены доступа. В БД и конфигурации хранятся только хеши; токены с высокой энтропией
-(256 бит), поэтому быстрого SHA-256 достаточно (медленный KDF нужен для паролей, не для них)."""
+"""Access tokens. Only hashes are stored in the DB and config. Tokens have high entropy
+(256 bits), so a fast SHA-256 is enough (a slow KDF is needed for passwords, not for these)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def hash_token(token: str) -> str:
 
 
 def verify_token(token: str, expected_hash: str) -> bool:
-    """Сравнение с постоянным временем. Пустой ожидаемый хеш никогда не совпадает."""
+    """Constant-time comparison. An empty expected hash never matches."""
     if not token or not expected_hash:
         return False
     return hmac.compare_digest(hash_token(token), expected_hash)

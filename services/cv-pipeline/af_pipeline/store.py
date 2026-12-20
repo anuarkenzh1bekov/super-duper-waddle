@@ -1,11 +1,11 @@
-"""Хранилище артефактов стадий.
+"""Artifact storage for stages.
 
-Правила (см. архитектуру):
-  * каждая попытка стадии пишет в **свой** префикс ``runs/{run_id}/{stage}/a{attempt}/``;
-    S3 не умеет атомарный rename, поэтому точкой фиксации служит CAS в БД, а не маркер;
-  * ``manifest.json`` содержит хеши файлов, ``_SUCCESS`` пишется последним (справочный маркер);
-  * ``output_hash`` зависит только от содержимого файлов, а не от попытки или времени:
-    одинаковый результат даёт одинаковый хеш, и кэш downstream-стадий срабатывает.
+Rules (see the architecture docs):
+  * each stage attempt writes under **its own** prefix ``runs/{run_id}/{stage}/a{attempt}/``;
+    S3 has no atomic rename, so the commit point is the CAS in the DB, not a marker;
+  * ``manifest.json`` holds the file hashes, ``_SUCCESS`` is written last (an informational marker);
+  * ``output_hash`` depends only on file contents, not on the attempt or the time:
+    the same result gives the same hash, so downstream stage caches hit.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ class ArtifactStore(Protocol):
 
 
 class LocalStore:
-    """Файловое хранилище для разработки и тестов; запись атомарна (tmp + replace)."""
+    """File storage for development and tests; writes are atomic (tmp + replace)."""
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
@@ -110,7 +110,7 @@ def commit_files(
     *,
     meta: dict | None = None,
 ) -> str:
-    """Записать файлы попытки и вернуть ``output_hash`` (зависит только от содержимого)."""
+    """Write the attempt's files and return ``output_hash`` (depends only on the content)."""
     hashes = {name: sha256_bytes(data) for name, data in sorted(files.items())}
     for name, data in files.items():
         store.put(prefix + name, data)

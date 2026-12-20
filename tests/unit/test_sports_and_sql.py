@@ -34,7 +34,7 @@ def test_security_definer_functions_pin_search_path():
 
 
 def test_view_filter_functions_are_executable_by_reader_roles():
-    """Функции внутри views проверяются по правам читающего, а не владельца view."""
+    """Functions called inside views are checked against the reader's privileges."""
     text = Path(__file__).parents[2].joinpath("infra/migrations/versions/0004_functions_grants.sql").read_text()
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
     flat = " ".join(text.split())

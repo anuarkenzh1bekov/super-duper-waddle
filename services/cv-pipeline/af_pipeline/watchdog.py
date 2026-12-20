@@ -1,10 +1,10 @@
-"""Сторож: возвращает зависшие стадии в работу.
+"""Watchdog: returns stuck stages to work.
 
-* ``running`` без heartbeat дольше таймаута: воркер умер. Стадия возвращается в ``pending`` и
-  считается сбоем (иначе стадия, убивающая воркер, будет перезапускаться бесконечно);
-  по исчерпании попыток ``failed``. Старая попытка ограждена (attempt вырастет при новом взятии).
-* ``queued`` дольше таймаута: сообщение потеряно (рестарт брокера). Возврат в ``pending`` без
-  штрафа; дубль сообщения безвреден, потому что взять в работу можно только из ``queued``.
+* ``running`` with no heartbeat for longer than the timeout: the worker died. The stage goes back to ``pending`` and
+  counts as a failure (otherwise a stage that kills its worker would restart forever);
+  once attempts run out it becomes ``failed``. The old attempt is fenced (its ``attempt`` grows on the next claim).
+* ``queued`` longer than the timeout: the message was lost (broker restart). Return to ``pending`` without
+  penalty. A duplicate message is harmless because a stage can only be claimed from ``queued``.
 """
 
 from __future__ import annotations
