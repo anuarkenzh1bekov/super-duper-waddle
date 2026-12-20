@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from af_api import errors
 from af_api.security import csrf_ok
+from af_api.agent_client import AgentClient, HttpAgentClient
 from af_api.tasks import CeleryTaskSender, TaskSender
 from af_common.db import Database
 from af_common.jsonlog import setup_logging
@@ -18,7 +19,8 @@ from af_contracts import ErrorCode
 
 
 def create_app(settings: Settings | None = None, *, db: Database | None = None,
-               s3: S3Client | None = None, tasks: TaskSender | None = None) -> FastAPI:
+               s3: S3Client | None = None, tasks: TaskSender | None = None,
+               agent: AgentClient | None = None) -> FastAPI:
     s = settings or get_settings()
     own_db = db is None
 
@@ -31,6 +33,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
         app.state.s3 = s3 or S3Client(s)
         app.state.s3.ensure_bucket()
         app.state.tasks = tasks or CeleryTaskSender(s.redis_url)
+        app.state.agent = agent or HttpAgentClient(s)
         yield
         if own_db:
             app.state.db.close()
@@ -55,7 +58,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
                        allow_methods=["GET", "POST", "DELETE"],
                        allow_headers=["content-type", "idempotency-key", "x-af-csrf", "authorization"])
 
-    from af_api.routes import auth, corrections, health, matches, reports, runs, shares, uploads
-    for mod in (health, auth, matches, uploads, runs, corrections, reports, shares):
+    from af_api.routes import auth, corrections, health, matches, questions, reports, runs, shares, uploads
+    for mod in (health, auth, matches, uploads, runs, corrections, reports, shares, questions):
         app.include_router(mod.router)
     return app

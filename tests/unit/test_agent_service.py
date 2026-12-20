@@ -124,3 +124,28 @@ def test_eval_harness_reports_failures():
               "expect": {"status": "unsupported"}}]
     report = run_eval(Agent(Scripted(set())), make(), items)  # model wrongly answers instead of refusing
     assert report["passed"] == 0 and report["failures"][0]["id"] == "x"
+
+
+def test_hypothesis_is_stored_answered_in_background_and_failures_never_stay_running():
+    from af_agent.store import MemoryStore
+
+    store = MemoryStore()
+    app = server.create_app(SETTINGS, lambda mid: make(), FakeLLM(plan_json(), "Done."), store)
+    h = {"x-service-token": TOKEN}
+    r = TestClient(app).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "Do we concede?"}, headers=h)
+    assert r.status_code == 202
+    row = store.rows[r.json()["hypothesis_id"]]
+    assert row["status"] == "done" and row["answer"]["verdict"] == "confirmed"
+
+    class Boom:
+        def complete(self, s, u):
+            raise ValueError("unexpected")
+
+    store2 = MemoryStore()
+    app2 = server.create_app(SETTINGS, lambda mid: make(), Boom(), store2)
+    r = TestClient(app2).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "q"}, headers=h)
+    assert store2.rows[r.json()["hypothesis_id"]]["status"] == "failed"
+    # without a store the endpoint is not available, and the token is still required
+    assert TestClient(server.create_app(SETTINGS, lambda m: make(), FakeLLM())).post(
+        "/internal/v1/hypotheses", json={"match_id": MID, "question": "q"}, headers=h).status_code == 501
+    assert TestClient(app).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "q"}).status_code == 401

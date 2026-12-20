@@ -50,3 +50,13 @@ def test_bearer_admin_skips_csrf_header(client):
     r = client.get("/v1/auth/me", headers={"authorization": f"Bearer {ADMIN}"})
     assert r.status_code == 200 and r.json()["kind"] == "admin"
     assert client.get("/v1/auth/me", headers={"authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_question_endpoints_require_admin(client):
+    mid = "11111111-1111-1111-1111-111111111111"
+    assert client.post(f"/v1/matches/{mid}/questions", json={"text": "hi"}).status_code in (401, 403)
+    assert client.get(f"/v1/hypotheses/{mid}").status_code == 401
+    assert client.get(f"/v1/matches/{mid}/hypotheses").status_code == 401
+    r = client.post(f"/v1/matches/{mid}/questions", json={"text": "x" * 501},
+                    headers={"authorization": f"Bearer {ADMIN}"})
+    assert r.status_code == 422  # validated before any database access

@@ -19,7 +19,7 @@ def test_manifests_are_consistent():
 def test_migrations_parse_with_postgres_parser():
     pglast = pytest.importorskip("pglast")
     files = sorted(Path(__file__).parents[2].joinpath("infra/migrations/versions").glob("*.sql"))
-    assert [f.name[:4] for f in files] == ["0001", "0002", "0003", "0004"]
+    assert [f.name[:4] for f in files] == ["0001", "0002", "0003", "0004", "0005"]
     for f in files:
         assert pglast.parse_sql(f.read_text())
 

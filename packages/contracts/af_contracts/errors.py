@@ -21,6 +21,7 @@ class ErrorCode(StrEnum):
     RUN_NOT_ACTIVATABLE = "run_not_activatable"
     NO_INPUT_EXPECTED = "no_input_expected"
     LINK_INVALID = "share_link_invalid"
+    AGENT_UNAVAILABLE = "agent_unavailable"
     INTERNAL = "internal_error"
 
 

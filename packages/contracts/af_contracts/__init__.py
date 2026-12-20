@@ -8,6 +8,7 @@ from af_contracts.tasks import (
     TASK_RUN_STAGE,
     TASK_VALIDATE_VIDEO,
 )
+from af_contracts.limits import MAX_QUESTION_CHARS
 from af_contracts.runevents import TERMINAL_KINDS, RunEventKind
 from af_contracts.stages import (
     FINAL_STAGE,
@@ -26,6 +27,7 @@ from af_contracts.stages import (
 )
 
 __all__ = [
+    "MAX_QUESTION_CHARS",
     "QUEUE_CPU",
     "QUEUE_GPU",
     "TASK_PROCESS_OUTBOX",

@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     agent_llm_max_tokens: int = 1024
     agent_llm_timeout_seconds: float = 30.0
     agent_service_token_hash: str = ""  # sha256 hex of the token the api sends to the agent
+    agent_service_token: SecretStr = SecretStr("")  # the token itself, used by the api when calling the agent
+    agent_url: str = "http://agent:8100"
+    agent_call_timeout_seconds: float = 10.0
 
 
 @lru_cache

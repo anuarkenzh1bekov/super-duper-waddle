@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from af_agent.llm_anthropic import AnthropicProvider
 from af_agent.pg_backend import PgBackend
 from af_agent.server import create_app
+from af_agent.store import PgStore
 from af_common.db import Database
 from af_common.jsonlog import setup_logging
 from af_common.settings import get_settings
@@ -20,7 +21,9 @@ def create() -> FastAPI:
     s = get_settings()
     db = Database(s.database_url, min_size=1, max_size=s.db_pool_max)  # DSN uses the agent_ro role
     db.open()
-    return create_app(s, lambda match_id: _checked(PgBackend(db, match_id)), AnthropicProvider(s))
+    store = PgStore(db)
+    store.fail_stale()
+    return create_app(s, lambda match_id: _checked(PgBackend(db, match_id)), AnthropicProvider(s), store)
 
 
 def _checked(backend: PgBackend) -> PgBackend:

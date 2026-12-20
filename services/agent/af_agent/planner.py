@@ -17,8 +17,8 @@ from af_agent.model import DataBackend, EventFilter, FollowedBySpec, ToolError
 from af_agent.toolbox import ToolBox
 from af_agent.verdict import VerdictPolicy
 from af_agent.verifier import VerifyError, render
+from af_contracts import MAX_QUESTION_CHARS
 
-MAX_QUESTION_CHARS = 500
 MAX_EXTRA_STEPS = 6
 EXTRA_TOOLS = {"describe_data", "aggregate", "list_events", "state_at_events", "get_metric", "to_clips"}
 

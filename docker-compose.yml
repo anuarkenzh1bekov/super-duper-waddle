@@ -85,6 +85,8 @@ services:
       AF_S3_PRESIGN_ENDPOINT_URL: ${AF_S3_PRESIGN_ENDPOINT_URL:-http://localhost:9000}
       AF_FRONTEND_URL: ${AF_FRONTEND_URL:-http://localhost:5173}
       AF_COOKIE_SECURE: ${AF_COOKIE_SECURE:-true}
+      AF_AGENT_URL: http://agent:8100
+      AF_AGENT_SERVICE_TOKEN: ${AF_AGENT_SERVICE_TOKEN:-}
     depends_on: {migrate: {condition: service_completed_successfully}}
 
   scheduler:

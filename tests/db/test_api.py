@@ -297,3 +297,50 @@ def test_delete_match_via_api_queues_file_cleanup(env, pg):
     with psycopg.connect(pg(None), autocommit=True) as c:
         assert c.execute("select count(*) from core.audit_log where match_id=%s and action='match.delete'",
                          [m]).fetchone()[0] == 1
+
+
+class FakeAgent:
+    def __init__(self):
+        self.asked, self.down = [], False
+
+    def ask(self, match_id, question):
+        from af_api.agent_client import AgentUnavailable
+        if self.down:
+            raise AgentUnavailable("down")
+        self.asked.append((str(match_id), question))
+        return "00000000-0000-0000-0000-0000000000aa"
+
+
+def test_questions_flow_and_access_rules(env, pg):
+    c = env.client
+    agent = FakeAgent()
+    env.app.state.agent = agent
+    ready = str(seed_match(pg))
+    not_ready = str(seed_match(pg))
+    rid = c.post(f"/v1/matches/{ready}/runs", json={}).json()["run_id"]
+    drive(env.eng, rid)
+    assert c.post(f"/v1/matches/{not_ready}/questions", json={"text": "hi"}).json()["code"] == "match_not_ready"
+    r = c.post(f"/v1/matches/{ready}/questions", json={"text": "Do we concede shots?"})
+    assert r.status_code == 202 and agent.asked == [(ready, "Do we concede shots?")]
+    agent.down = True
+    assert c.post(f"/v1/matches/{ready}/questions", json={"text": "again"}).status_code == 503
+    # the agent service writes the row; the api only reads it
+    hid = "00000000-0000-0000-0000-0000000000aa"
+    with psycopg.connect(pg("agent_ro"), autocommit=True) as a:
+        a.execute("insert into agent.hypothesis (id, match_id, question, status, verdict) values (%s,%s,'q','done','confirmed')",
+                  [hid, ready])
+    got = c.get(f"/v1/hypotheses/{hid}").json()
+    assert got["verdict"] == "confirmed" and got["match_id"] == ready
+    assert [x["id"] for x in c.get(f"/v1/matches/{ready}/hypotheses").json()["items"]] == [hid]
+    assert c.get("/v1/hypotheses/00000000-0000-0000-0000-0000000000bb").status_code == 404
+    # share-link viewers can neither ask nor read answers
+    token = c.post(f"/v1/matches/{ready}/share-links", json={}).json()["token"]
+    guest = anon(env)
+    guest.get(f"/v1/shared/{token}", follow_redirects=False)
+    assert guest.post(f"/v1/matches/{ready}/questions", json={"text": "hi"}).status_code == 403
+    assert guest.get(f"/v1/hypotheses/{hid}").status_code == 403
+    assert guest.get(f"/v1/matches/{ready}/hypotheses").status_code == 403
+    # deleting the match removes its answers
+    assert c.delete(f"/v1/matches/{ready}").status_code == 202
+    with psycopg.connect(pg(None), autocommit=True) as a:
+        assert a.execute("select count(*) from agent.hypothesis where match_id=%s", [ready]).fetchone()[0] == 0

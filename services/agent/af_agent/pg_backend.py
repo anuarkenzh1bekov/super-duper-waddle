@@ -47,6 +47,11 @@ class PgBackend:
         return self._context()["sport"]
 
     @property
+    def active_run_id(self) -> str | None:
+        r = self._context()["active_run_id"]
+        return str(r) if r else None
+
+    @property
     def pitch_length_cm(self) -> int:
         return self._context()["pitch_length_cm"]
 

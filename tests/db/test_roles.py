@@ -118,3 +118,18 @@ def test_correction_requires_target_unless_add(pg):
 def test_migrations_are_idempotent(pg):
     from af_common.migrate import migrate
     assert migrate(pg(None)) == []
+
+
+def test_agent_role_writes_only_the_agent_schema_and_api_only_reads_it(pg):
+    mid = seed_match(pg)
+    hid = new_id()
+    with conn(pg, "agent_ro") as c:
+        c.execute("insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [hid, mid])
+        c.execute("update agent.hypothesis set status='done' where id=%s", [hid])
+        denied(c, "delete from agent.hypothesis where id=%s", [hid])
+    with conn(pg, "api_rw") as c:
+        assert c.execute("select status from agent.hypothesis where id=%s", [hid]).fetchone()[0] == "done"
+        denied(c, "update agent.hypothesis set status='failed' where id=%s", [hid])
+        denied(c, "insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [new_id(), mid])
+    with conn(pg, "metrics_ro") as c:
+        denied(c, "select * from agent.hypothesis")
