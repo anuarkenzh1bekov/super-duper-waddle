@@ -1,0 +1,28 @@
+# Продуктовый план и любые PDF не хранятся в репозитории
+*.pdf
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Локальное окружение и секреты
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Локальные кэши и встроенные бинарники (Postgres для тестов и т.п.)
+.cache/
+
+# Данные разработки
+data/
+*.log
