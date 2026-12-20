@@ -1,0 +1,109 @@
+# Каркас: postgres, redis, minio, migrate, api, scheduler, воркеры cpu/gpu, caddy.
+# Не запускалось в этом окружении (нет docker): проверен только синтаксис YAML.
+x-app: &app
+  build: {context: ., dockerfile: infra/docker/Dockerfile}
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  networks: [internal]
+
+x-common-env: &common-env
+  AF_REDIS_URL: redis://redis:6379/0
+  AF_S3_ENDPOINT_URL: http://minio:9000
+  AF_S3_BUCKET: actionflow
+  AF_S3_ACCESS_KEY: ${AF_S3_ACCESS_KEY:?set in .env}
+  AF_S3_SECRET_KEY: ${AF_S3_SECRET_KEY:?set in .env}
+  AF_MOCK_STAGES: "true"
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: actionflow
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres -d actionflow"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: [redis-server, --save, "", --appendonly, "no"]  # очередь транспортная, состояние в Postgres
+    networks: [internal]
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: [server, /data]
+    environment:
+      MINIO_ROOT_USER: ${AF_S3_ACCESS_KEY:?set in .env}
+      MINIO_ROOT_PASSWORD: ${AF_S3_SECRET_KEY:?set in .env}
+    volumes: [miniodata:/data]
+    networks: [internal]
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: [python, -m, af_common.migrate]
+    environment:
+      AF_ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/actionflow
+      AF_DB_PASSWORD_API_RW: ${AF_DB_PASSWORD_API_RW:?set in .env}
+      AF_DB_PASSWORD_PIPELINE_RW: ${AF_DB_PASSWORD_PIPELINE_RW:?set in .env}
+      AF_DB_PASSWORD_AGENT_RO: ${AF_DB_PASSWORD_AGENT_RO:?set in .env}
+      AF_DB_PASSWORD_EVAL_RW: ${AF_DB_PASSWORD_EVAL_RW:?set in .env}
+      AF_DB_PASSWORD_METRICS_RO: ${AF_DB_PASSWORD_METRICS_RO:?set in .env}
+    depends_on: {postgres: {condition: service_healthy}}
+
+  api:
+    <<: *app
+    command: [uvicorn, af_api.app:create_app, --factory, --host, 0.0.0.0, --port, "8000"]
+    environment:
+      <<: *common-env
+      AF_DATABASE_URL: postgresql://api_rw:${AF_DB_PASSWORD_API_RW}@postgres:5432/actionflow
+      AF_ADMIN_TOKEN_HASH: ${AF_ADMIN_TOKEN_HASH:?sha256 hex of the admin token}
+      AF_S3_PRESIGN_ENDPOINT_URL: ${AF_S3_PRESIGN_ENDPOINT_URL:-http://localhost:9000}
+      AF_FRONTEND_URL: ${AF_FRONTEND_URL:-http://localhost:5173}
+      AF_COOKIE_SECURE: ${AF_COOKIE_SECURE:-true}
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
+  scheduler:
+    <<: *app
+    command: [python, -m, af_pipeline.scheduler]
+    environment: &pipeline-env
+      <<: *common-env
+      AF_DATABASE_URL: postgresql://pipeline_rw:${AF_DB_PASSWORD_PIPELINE_RW}@postgres:5432/actionflow
+      AF_ARTIFACT_ROOT: s3
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
+  worker-cpu:
+    <<: *app
+    command: [celery, -A, af_pipeline.celery_app, worker, -Q, cpu, -c, "2", --loglevel=INFO]
+    environment: *pipeline-env
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
+  worker-gpu:
+    <<: *app
+    # одна GPU-задача за раз; для реальных моделей добавить deploy.resources.reservations.devices
+    command: [celery, -A, af_pipeline.celery_app, worker, -Q, gpu, -c, "1", --loglevel=INFO]
+    environment: *pipeline-env
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes: [./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data]
+    environment:
+      AF_S3_BUCKET: actionflow
+    depends_on: [api, minio]
+    networks: [internal, default]
+
+networks:
+  internal: {internal: true}
+
+volumes: {pgdata: {}, miniodata: {}, caddy_data: {}}

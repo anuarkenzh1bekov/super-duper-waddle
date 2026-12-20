@@ -1,0 +1,33 @@
+from pathlib import Path
+
+import pytest
+
+from af_sports import all_sports, get_sport
+
+
+def test_manifests_are_consistent():
+    for s in all_sports():
+        codes = [e.code for e in s.event_types]
+        assert len(codes) == len(set(codes))
+        assert s.pitch_length_cm > 0 and s.n_periods >= 1
+        assert {m.name for m in s.metrics}
+    assert {e.code for e in get_sport("football").event_types} >= {"pass", "shot"}
+    with pytest.raises(KeyError):
+        get_sport("hockey")
+
+
+def test_migrations_parse_with_postgres_parser():
+    pglast = pytest.importorskip("pglast")
+    files = sorted(Path(__file__).parents[2].joinpath("infra/migrations/versions").glob("*.sql"))
+    assert [f.name[:4] for f in files] == ["0001", "0002", "0003", "0004"]
+    for f in files:
+        assert pglast.parse_sql(f.read_text())
+
+
+def test_security_definer_functions_pin_search_path():
+    pglast = pytest.importorskip("pglast")
+    text = Path(__file__).parents[2].joinpath("infra/migrations/versions/0004_functions_grants.sql").read_text()
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+    n_def = text.lower().count("security definer")
+    assert n_def == 6
+    assert text.count("set search_path = pg_catalog, pg_temp") >= n_def

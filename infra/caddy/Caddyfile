@@ -1,0 +1,41 @@
+# Единственная точка входа. Не проверялось в этом окружении (нет caddy/docker).
+{$AF_SITE_ADDRESS::80} {
+	# токен ссылки не должен попадать в логи
+	log {
+		format filter {
+			wrap json
+			request>uri regexp "/v1/shared/[^/?]+" "/v1/shared/REDACTED"
+			request>headers>Cookie delete
+			request>headers>Authorization delete
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+
+	handle /v1/* {
+		reverse_proxy api:8000 {
+			flush_interval -1   # SSE без буферизации
+		}
+	}
+	handle /healthz {
+		reverse_proxy api:8000
+	}
+
+	# тяжёлые файлы: сначала проверка доступа в api, затем байты из MinIO (Range поддерживается)
+	handle /media/* {
+		forward_auth api:8000 {
+			uri /internal/media-auth
+			copy_headers Cookie
+		}
+		uri strip_prefix /media
+		rewrite * /{$AF_S3_BUCKET:actionflow}{uri}
+		reverse_proxy minio:9000 {
+			header_up Host minio:9000
+		}
+	}
+}

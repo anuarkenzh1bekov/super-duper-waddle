@@ -9,6 +9,7 @@ import time
 from af_pipeline.celery_app import enqueue_stage, runtime
 from af_pipeline.dispatcher import Dispatcher
 from af_pipeline.outbox import process_outbox
+from af_pipeline.validate import FfprobeProber, MockProber, sweep_stuck_validations
 from af_pipeline.watchdog import sweep
 
 log = logging.getLogger("af.scheduler")
@@ -36,6 +37,8 @@ def main(interval: float = 2.0) -> None:
                 if any(swept.values()):
                     log.warning("watchdog: %s", swept)
                 process_outbox(rt.db, rt.stores_for_cleanup())
+                prober = MockProber() if rt.settings.mock_stages else FfprobeProber(rt.s3)
+                sweep_stuck_validations(rt.db, rt.settings, prober)
         except Exception:  # noqa: BLE001 — цикл не должен падать от временных сбоев
             log.exception("scheduler iteration failed")
         time.sleep(interval)

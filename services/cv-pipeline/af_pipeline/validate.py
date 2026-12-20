@@ -126,3 +126,14 @@ def validate_asset(db: Database, settings: Settings, prober: Prober, asset_id: s
                            pipeline_version=settings.pipeline_version,
                            max_active=settings.max_active_runs_per_match)
     return "ready" if ok else "rejected"
+
+
+def sweep_stuck_validations(db: Database, settings: Settings, prober: Prober, older_than_seconds: int = 300) -> int:
+    """Страховка на случай потерянной задачи проверки: файлы в ``validating`` дольше порога."""
+    with db.tx() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "select id from core.video_asset where status='validating'"
+            " and uploaded_at < now() - make_interval(secs => %s)", [older_than_seconds])]
+    for i in ids:
+        validate_asset(db, settings, prober, str(i))
+    return len(ids)
