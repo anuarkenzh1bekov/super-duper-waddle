@@ -29,4 +29,7 @@ jobs:
       - name: Install
         run: pip install -e ".[all]" pglast
       - name: Unit and database tests
-        run: pytest tests -q -p no:warnings -ra
+        run: pytest tests -q -p no:warnings -ra --junitxml=junit.xml
+      - name: Report failures as annotations
+        if: failure()
+        run: python scripts/ci_annotations.py junit.xml
