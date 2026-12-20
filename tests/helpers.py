@@ -91,3 +91,10 @@ def drive(eng: Engine, run_id, max_rounds: int = 200) -> str:
         for sr_id, _queue in batch:
             eng.runner.run_stage(str(sr_id))
     return run_status(eng, run_id)
+
+
+def stage_run_id(eng: Engine, run_id, stage: str) -> str:
+    """The dispatcher ticks every active run in the database, so tests must not pick from the shared queue."""
+    with eng.db.tx() as conn:
+        return str(conn.execute("select id from perception.stage_run where run_id=%s and stage=%s",
+                                [run_id, stage]).fetchone()["id"])

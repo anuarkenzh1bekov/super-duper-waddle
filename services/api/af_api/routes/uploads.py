@@ -116,8 +116,8 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
             return {"asset_id": str(u["asset_id"]), "status": "validating"}
         if u["status"] != "open":
             raise ApiError(ErrorCode.UPLOAD_STATE, {"status": u["status"]})
-        parts = sorted(({"PartNumber": x.part_number, "ETag": x.etag} for x in body.parts),
-                       key=lambda x: x["PartNumber"])
+        parts = sorted(({"part_number": x.part_number, "etag": x.etag} for x in body.parts),
+                       key=lambda x: x["part_number"])
         try:
             s3.complete_multipart(u["s3_key"], u["s3_upload_id"], parts)
         except ClientError as e:

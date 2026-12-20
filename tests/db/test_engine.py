@@ -8,7 +8,7 @@ from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import Fenced, StageResult
 from af_pipeline.watchdog import sweep
 from af_contracts import STAGES
-from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_statuses
+from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
 
 pytestmark = pytest.mark.db
 
@@ -173,7 +173,7 @@ def test_killed_worker_is_requeued_and_zombie_cannot_commit(pg, eng):
     mid = seed_match(pg)
     rid = new_run(eng, mid)
     eng.disp.tick()
-    sr_id = next(sr for sr, _ in eng.queued)  # probe
+    sr_id = stage_run_id(eng, rid, "probe")
     claimed = eng.runner._claim(str(sr_id))
     sr, attempt = claimed
     assert attempt == 1 and stage_statuses(eng, rid)["probe"] == "running"
@@ -208,7 +208,7 @@ def test_duplicate_message_is_harmless(pg, eng):
     mid = seed_match(pg)
     rid = new_run(eng, mid)
     eng.disp.tick()
-    sr_id = str(eng.queued[0][0])
+    sr_id = stage_run_id(eng, rid, "probe")
     assert eng.runner.run_stage(sr_id) == "succeeded"
     assert eng.runner.run_stage(sr_id) == "skipped"
 
@@ -217,7 +217,7 @@ def test_cancel_run_fences_running_stage(pg, eng):
     mid = seed_match(pg)
     rid = new_run(eng, mid)
     eng.disp.tick()
-    sr_id = str(eng.queued[0][0])
+    sr_id = stage_run_id(eng, rid, "probe")
     sr, attempt = eng.runner._claim(sr_id)
     with psycopg.connect(pg("api_rw"), autocommit=True) as c:
         assert c.execute("select perception.cancel_run(%s)", [rid]).fetchone()[0] is True
