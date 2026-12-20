@@ -1,0 +1,67 @@
+"""Настройки из переменных окружения (префикс ``AF_``). Секреты читаются из env или файлов
+(``AF_DATABASE_URL_FILE`` и т. п. не нужны: docker secrets монтируются и подставляются в env
+entrypoint-ом)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="AF_", extra="ignore")
+
+    # --- БД: у каждого сервиса свой DSN со своей ролью ---
+    database_url: str = "postgresql://api_rw@127.0.0.1:5432/actionflow"
+    db_pool_min: int = 1
+    db_pool_max: int = 10
+
+    # --- S3 (MinIO) ---
+    s3_endpoint_url: str | None = None  # внутренний адрес
+    s3_presign_endpoint_url: str | None = None  # адрес, доступный браузеру (если отличается)
+    s3_region: str = "us-east-1"
+    s3_bucket: str = "actionflow"
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+
+    # --- Очередь ---
+    redis_url: str = "redis://127.0.0.1:6379/0"
+
+    # --- api: доступ ---
+    admin_token_hash: str = ""  # sha256 hex от админ-токена; пусто = вход запрещён
+    session_ttl_seconds: int = 12 * 3600
+    share_session_ttl_seconds: int = 6 * 3600
+    share_link_default_days: int = 30
+    cookie_name: str = "af_session"
+    cookie_secure: bool = True
+    cookie_samesite: str = "strict"
+    frontend_url: str = "http://localhost:5173"
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+
+    # --- Лимиты загрузки/валидации ---
+    max_upload_bytes: int = 12 * 1024**3
+    upload_part_bytes: int = 64 * 1024**2
+    upload_session_ttl_hours: int = 48
+    max_video_seconds: int = 3 * 3600
+    min_video_seconds: int = 60
+    min_video_height_reject: int = 360
+    min_video_height_warn: int = 720
+    presign_ttl_seconds: int = 3600
+
+    # --- Пайплайн ---
+    heartbeat_interval_seconds: float = 10.0
+    heartbeat_timeout_seconds: float = 60.0
+    queued_timeout_seconds: float = 180.0
+    stage_max_attempts: int = 3
+    max_active_runs_per_match: int = 3
+    artifact_root: str = "s3"  # "s3" или путь к локальной папке (для разработки и тестов)
+    mock_stages: bool = True  # пока нет моделей: стадии-заглушки
+
+    pipeline_version: str = "dev"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,41 @@
+"""Сборка зависимостей пайплайна (БД, хранилище, реализации стадий) из настроек."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from af_common.db import Database
+from af_common.s3 import S3Client
+from af_common.settings import Settings, get_settings
+from af_pipeline.stages import registry
+from af_pipeline.store import ArtifactStore, LocalStore, S3Store
+from af_sports import sync_registry
+
+
+@dataclass
+class Runtime:
+    settings: Settings
+    db: Database
+    store: ArtifactStore
+    s3: S3Client | None
+    impls: dict
+
+    def stores_for_cleanup(self) -> list[ArtifactStore]:
+        stores = [self.store]
+        if self.s3 is not None and not isinstance(self.store, S3Store):
+            stores.append(S3Store(self.s3))
+        return stores
+
+
+def build_runtime(settings: Settings | None = None) -> Runtime:
+    s = settings or get_settings()
+    db = Database(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max)
+    db.open()
+    s3 = S3Client(s)
+    if s.artifact_root == "s3":
+        store: ArtifactStore = S3Store(s3)
+    else:
+        store = LocalStore(s.artifact_root)
+    with db.tx() as conn:
+        sync_registry(conn)
+    return Runtime(s, db, store, s3, registry(s.mock_stages))

@@ -1,0 +1,43 @@
+"""Сторож: возвращает зависшие стадии в работу.
+
+* ``running`` без heartbeat дольше таймаута: воркер умер. Стадия возвращается в ``pending`` и
+  считается сбоем (иначе стадия, убивающая воркер, будет перезапускаться бесконечно);
+  по исчерпании попыток ``failed``. Старая попытка ограждена (attempt вырастет при новом взятии).
+* ``queued`` дольше таймаута: сообщение потеряно (рестарт брокера). Возврат в ``pending`` без
+  штрафа; дубль сообщения безвреден, потому что взять в работу можно только из ``queued``.
+"""
+
+from __future__ import annotations
+
+from af_common.db import Database
+from af_common.settings import Settings
+from af_pipeline.events import emit
+
+
+def sweep(db: Database, settings: Settings) -> dict[str, int]:
+    out = {"requeued_running": 0, "failed": 0, "requeued_queued": 0}
+    with db.tx() as conn:
+        rows = conn.execute(
+            "update perception.stage_run set failures=failures+1, worker_id=null,"
+            " status = case when failures+1 >= %s then 'failed' else 'pending' end,"
+            " finished_at = case when failures+1 >= %s then now() else null end,"
+            " error = jsonb_build_object('type','WorkerLost','message','heartbeat timeout')"
+            " where status='running' and heartbeat_at < now() - make_interval(secs => %s)"
+            " returning run_id, stage, status, attempt",
+            [settings.stage_max_attempts, settings.stage_max_attempts, settings.heartbeat_timeout_seconds],
+        ).fetchall()
+        for r in rows:
+            if r["status"] == "failed":
+                out["failed"] += 1
+                emit(conn, r["run_id"], "stage.failed", r["stage"], {"reason": "worker_lost"})
+            else:
+                out["requeued_running"] += 1
+                emit(conn, r["run_id"], "stage.requeued", r["stage"], {"reason": "worker_lost"})
+        rows = conn.execute(
+            "update perception.stage_run set status='pending', queued_at=null"
+            " where status='queued' and queued_at < now() - make_interval(secs => %s)"
+            " returning run_id, stage", [settings.queued_timeout_seconds]).fetchall()
+        for r in rows:
+            out["requeued_queued"] += 1
+            emit(conn, r["run_id"], "stage.requeued", r["stage"], {"reason": "queue_timeout"})
+    return out

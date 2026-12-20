@@ -1,0 +1,45 @@
+"""Процесс-планировщик: диспетчер + сторож + очистка удалённого в одном цикле."""
+
+from __future__ import annotations
+
+import logging
+import signal
+import time
+
+from af_pipeline.celery_app import enqueue_stage, runtime
+from af_pipeline.dispatcher import Dispatcher
+from af_pipeline.outbox import process_outbox
+from af_pipeline.watchdog import sweep
+
+log = logging.getLogger("af.scheduler")
+
+
+def main(interval: float = 2.0) -> None:
+    rt = runtime()
+    disp = Dispatcher(rt.db, rt.store, rt.settings, rt.impls, enqueue_stage)
+    stop = False
+
+    def _stop(*_):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    last_slow = 0.0
+    while not stop:
+        try:
+            disp.tick()
+            now = time.monotonic()
+            if now - last_slow > 10:  # сторож и очистка реже диспетчера
+                last_slow = now
+                swept = sweep(rt.db, rt.settings)
+                if any(swept.values()):
+                    log.warning("watchdog: %s", swept)
+                process_outbox(rt.db, rt.stores_for_cleanup())
+        except Exception:  # noqa: BLE001 — цикл не должен падать от временных сбоев
+            log.exception("scheduler iteration failed")
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,61 @@
+"""Тонкий адаптер Celery: транспорт сообщений и больше ничего.
+
+Состояние, повторы и ограждение живут в Postgres; потеря сообщения лечится сторожем.
+Очереди: ``cpu`` и ``gpu``; воркер GPU запускается с ``-Q gpu -c 1`` (одна GPU-задача за раз).
+"""
+
+from __future__ import annotations
+
+from celery import Celery
+
+from af_common.jsonlog import setup_logging
+from af_common.settings import get_settings
+from af_contracts import TASK_PROCESS_OUTBOX, TASK_RUN_STAGE, TASK_VALIDATE_VIDEO
+from af_pipeline.outbox import process_outbox
+from af_pipeline.runner import StageRunner
+from af_pipeline.runtime import Runtime, build_runtime
+from af_pipeline.validate import FfprobeProber, MockProber, validate_asset
+
+settings = get_settings()
+app = Celery("af_pipeline", broker=settings.redis_url)
+app.conf.update(
+    task_default_queue="cpu",
+    task_acks_late=True,
+    worker_prefetch_multiplier=1,
+    task_serializer="json",
+    accept_content=["json"],
+    broker_connection_retry_on_startup=True,
+)
+
+_rt: Runtime | None = None
+
+
+def runtime() -> Runtime:
+    global _rt
+    if _rt is None:
+        setup_logging()
+        _rt = build_runtime()
+    return _rt
+
+
+@app.task(name=TASK_RUN_STAGE)
+def run_stage(stage_run_id: str) -> str:
+    rt = runtime()
+    return StageRunner(rt.db, rt.store, rt.settings, rt.impls).run_stage(stage_run_id)
+
+
+@app.task(name=TASK_VALIDATE_VIDEO)
+def validate_video(asset_id: str) -> str:
+    rt = runtime()
+    prober = MockProber() if rt.settings.mock_stages else FfprobeProber(rt.s3)
+    return validate_asset(rt.db, rt.settings, prober, asset_id)
+
+
+@app.task(name=TASK_PROCESS_OUTBOX)
+def process_outbox_task() -> int:
+    rt = runtime()
+    return process_outbox(rt.db, rt.stores_for_cleanup())
+
+
+def enqueue_stage(stage_run_id: str, queue: str) -> None:
+    app.send_task(TASK_RUN_STAGE, args=[stage_run_id], queue=queue)
