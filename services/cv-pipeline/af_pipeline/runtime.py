@@ -32,6 +32,7 @@ def build_runtime(settings: Settings | None = None) -> Runtime:
     db = Database(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max)
     db.open()
     s3 = S3Client(s)
+    s3.ensure_bucket()
     if s.artifact_root == "s3":
         store: ArtifactStore = S3Store(s3)
     else:

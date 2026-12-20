@@ -79,17 +79,15 @@ def stage_statuses(eng: Engine, run_id) -> dict[str, str]:
             "select stage, status from perception.stage_run where run_id=%s", [run_id])}
 
 
-def drive(eng: Engine, run_id, max_rounds: int = 100) -> str:
+def drive(eng: Engine, run_id, max_rounds: int = 200) -> str:
     """Крутить диспетчер и раннер, пока есть работа. Возвращает итоговый статус прогона."""
+    eng.queued.clear()
     for _ in range(max_rounds):
-        eng.queued.clear()
-        n = eng.disp.tick()
+        eng.disp.tick()
         batch = list(eng.queued)
+        eng.queued.clear()
+        if not batch:
+            break
         for sr_id, _queue in batch:
             eng.runner.run_stage(str(sr_id))
-        if n == 0 and not batch:
-            # возможны стадии, вернувшиеся в pending после повтора: ещё один тик решит
-            eng.disp.tick()
-            if not eng.queued:
-                break
     return run_status(eng, run_id)

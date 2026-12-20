@@ -29,6 +29,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
         if own_db:
             app.state.db.open()
         app.state.s3 = s3 or S3Client(s)
+        app.state.s3.ensure_bucket()
         app.state.tasks = tasks or CeleryTaskSender(s.redis_url)
         yield
         if own_db:

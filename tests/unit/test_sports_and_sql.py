@@ -31,3 +31,12 @@ def test_security_definer_functions_pin_search_path():
     n_def = text.lower().count("security definer")
     assert n_def == 6
     assert text.count("set search_path = pg_catalog, pg_temp") >= n_def
+
+
+def test_view_filter_functions_are_executable_by_reader_roles():
+    """Функции внутри views проверяются по правам читающего, а не владельца view."""
+    text = Path(__file__).parents[2].joinpath("infra/migrations/versions/0004_functions_grants.sql").read_text()
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+    flat = " ".join(text.split())
+    assert "grant execute on function read.allowed_matches(), read.is_wildcard() to api_rw, agent_ro, eval_rw" in flat
+    assert "metrics_ro" not in flat.split("grant execute on function read.allowed_matches()")[1].split(";")[0]

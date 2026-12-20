@@ -28,14 +28,17 @@
 
 	# тяжёлые файлы: сначала проверка доступа в api, затем байты из MinIO (Range поддерживается)
 	handle /media/* {
-		forward_auth api:8000 {
-			uri /internal/media-auth
-			copy_headers Cookie
-		}
-		uri strip_prefix /media
-		rewrite * /{$AF_S3_BUCKET:actionflow}{uri}
-		reverse_proxy minio:9000 {
-			header_up Host minio:9000
+		# route сохраняет порядок директив: forward_auth обязан увидеть исходный URI до переписывания
+		route {
+			forward_auth api:8000 {
+				uri /internal/media-auth
+				copy_headers Cookie
+			}
+			uri strip_prefix /media
+			rewrite * /{$AF_S3_BUCKET:actionflow}{uri}
+			reverse_proxy minio:9000 {
+				header_up Host minio:9000
+			}
 		}
 	}
 }

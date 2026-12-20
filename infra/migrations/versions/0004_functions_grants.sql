@@ -221,6 +221,10 @@ revoke all on function perception.provide_input(uuid, text) from public;
 revoke all on function perception.cancel_run(uuid) from public;
 revoke all on function read.allowed_matches() from public;
 revoke all on function read.is_wildcard() from public;
+-- Функции, вызываемые внутри views, проверяются по правам *читающего* пользователя (не владельца
+-- view), поэтому EXECUTE нужен каждой роли, читающей read.*. metrics_ro read.* не читает.
+grant usage on schema read to api_rw, agent_ro, eval_rw;
+grant execute on function read.allowed_matches(), read.is_wildcard() to api_rw, agent_ro, eval_rw;
 
 -- ---------- права на схемы и таблицы ----------
 revoke all on schema core, perception, agent, eval, read from public;
