@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from af_common.ids import new_id
 from af_contracts import ErrorCode
 from af_api.errors import ApiError
+from af_api.ratelimit import upload_limit
 from af_api.idempotency import run_idempotent
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only
@@ -47,7 +48,8 @@ def _session(conn, upload_id: uuid.UUID, lock: bool = False):
 
 
 @router.post("/matches/{match_id}/uploads", status_code=201)
-def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Principal = Depends(admin_only)):
+def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Principal = Depends(admin_only),
+                  _limit: None = Depends(upload_limit)):
     s = request.app.state.settings
     if body.size_bytes > s.max_upload_bytes:
         raise ApiError(ErrorCode.UPLOAD_TOO_LARGE, {"max_bytes": s.max_upload_bytes})

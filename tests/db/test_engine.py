@@ -272,3 +272,16 @@ def test_run_status_view(pg, eng):
         c.execute("select set_config('app.match_ids','*',true)")
         assert c.execute("select status from read.match_status where match_id=%s", [mid]).fetchone()[0] == "ready"
     assert len(STAGES) == 12
+
+
+def test_scheduler_gauges_reflect_database_state(pg, eng):
+    from af_pipeline import metrics
+
+    mid = seed_match(pg)
+    rid = new_run(eng, mid)
+    drive(eng, rid)
+    metrics.refresh_gauges(eng.db)
+    from prometheus_client import REGISTRY
+
+    assert REGISTRY.get_sample_value("af_stage_runs", {"stage": "finalize", "status": "succeeded"}) >= 1
+    assert REGISTRY.get_sample_value("af_runs", {"status": "succeeded"}) >= 1

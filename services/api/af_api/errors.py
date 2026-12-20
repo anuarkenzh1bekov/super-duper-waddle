@@ -40,7 +40,10 @@ def problem(code: ErrorCode, status: int, params: dict[str, Any] | None = None) 
 def install(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def _api(_: Request, e: ApiError):
-        return problem(e.code, e.status, e.params)
+        resp = problem(e.code, e.status, e.params)
+        if e.code == ErrorCode.RATE_LIMITED and "retry_after_seconds" in e.params:
+            resp.headers["Retry-After"] = str(e.params["retry_after_seconds"])
+        return resp
 
     @app.exception_handler(RequestValidationError)
     async def _val(_: Request, e: RequestValidationError):

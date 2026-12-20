@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from af_api.agent_client import AgentUnavailable
 from af_api.errors import ApiError
+from af_api.ratelimit import question_limit
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only
 from af_contracts import MAX_QUESTION_CHARS, ErrorCode
@@ -21,7 +22,8 @@ class QuestionIn(BaseModel):
 
 
 @router.post("/matches/{match_id}/questions", status_code=202)
-def ask(match_id: uuid.UUID, body: QuestionIn, request: Request, p: Principal = Depends(admin_only)):
+def ask(match_id: uuid.UUID, body: QuestionIn, request: Request, p: Principal = Depends(admin_only),
+        _limit: None = Depends(question_limit)):
     with request.app.state.db.tx(p.scope) as conn:
         get_match_or_404(conn, p, match_id)
         status = conn.execute("select status from read.match_status where match_id=%s", [match_id]).fetchone()

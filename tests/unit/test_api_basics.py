@@ -60,3 +60,44 @@ def test_question_endpoints_require_admin(client):
     r = client.post(f"/v1/matches/{mid}/questions", json={"text": "x" * 501},
                     headers={"authorization": f"Bearer {ADMIN}"})
     assert r.status_code == 422  # validated before any database access
+
+
+def test_rate_limiter_sliding_window():
+    from af_api.ratelimit import RateLimiter
+
+    now = [0.0]
+    rl = RateLimiter(clock=lambda: now[0])
+    assert [rl.check("k", 3, 60) for _ in range(3)] == [0.0, 0.0, 0.0]
+    wait = rl.check("k", 3, 60)
+    assert 0 < wait <= 60
+    assert rl.check("other", 3, 60) == 0.0  # keys are independent
+    now[0] = 61.0
+    assert rl.check("k", 3, 60) == 0.0  # the window has slid past the old hits
+    rl.record("f", 600)
+    assert rl.peek("f", 1, 600) > 0 and rl.peek("f", 2, 600) == 0.0
+    rl.sweep(max_age_s=10)
+    assert "k" not in rl._hits or rl._hits["k"]
+
+
+def test_login_failures_are_throttled_but_successes_are_not(client):
+    s = client.app.state.settings
+    h = {"x-af-csrf": "1"}
+    for _ in range(s.rate_limit_login_failures_per_10min):
+        assert client.post("/v1/auth/login", json={"token": "nope"}, headers=h).status_code == 401
+    r = client.post("/v1/auth/login", json={"token": "nope"}, headers=h)
+    assert r.status_code == 429 and r.json()["code"] == "rate_limited" and int(r.headers["retry-after"]) > 0
+    # even the right token is refused from this address until the window passes
+    assert client.post("/v1/auth/login", json={"token": ADMIN}, headers=h).status_code == 429
+
+
+def test_per_ip_limit_and_metrics_endpoint():
+    app = create_app(Settings(admin_token_hash=hash_token(ADMIN), cookie_secure=False, rate_limit_ip_per_minute=3))
+    c = TestClient(app)
+    assert [c.get("/v1/auth/me").status_code for _ in range(3)] == [401, 401, 401]
+    r = c.get("/v1/auth/me")
+    assert r.status_code == 429 and "retry-after" in r.headers
+    assert c.get("/healthz").status_code == 200  # probes are never throttled
+    body = c.get("/metrics").text
+    assert 'af_api_requests_total{method="GET",route="/v1/auth/me",status="401"} 3.0' in body
+    assert "af_api_request_seconds_bucket" in body
+    assert "/v1/auth/me?" not in body  # labels use route templates, never raw URLs

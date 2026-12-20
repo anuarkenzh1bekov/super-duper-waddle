@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     mock_stages: bool = True  # no models yet: placeholder stages
 
     pipeline_version: str = "dev"
+    pipeline_metrics_port: int = 9101  # scheduler exposes Prometheus metrics here; 0 disables
+
+    # --- rate limits (in memory, per api process) ---
+    rate_limit_enabled: bool = True
+    rate_limit_ip_per_minute: int = 600
+    rate_limit_login_failures_per_10min: int = 10
+    rate_limit_questions_per_minute: int = 10
+    rate_limit_questions_per_day: int = 100
+    rate_limit_uploads_per_hour: int = 10
+    trust_forwarded_for: bool = False  # true only behind a proxy that sets X-Forwarded-For (Caddy does)
 
     # --- agent ---
     anthropic_api_key: SecretStr = SecretStr("")  # lives only in the agent container, never logged

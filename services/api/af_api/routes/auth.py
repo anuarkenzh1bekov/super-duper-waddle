@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from af_common.tokens import hash_token, verify_token
 from af_contracts import ErrorCode
 from af_api.errors import ApiError
+from af_api.ratelimit import client_ip, limited
 from af_api.security import Principal, create_session, current_principal, set_session_cookie
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
@@ -19,7 +20,13 @@ class Login(BaseModel):
 @router.post("/login")
 def login(body: Login, request: Request):
     s = request.app.state.settings
+    limiter, key = request.app.state.limiter, f"login:{client_ip(request)}"
+    if s.rate_limit_enabled:
+        wait = limiter.peek(key, s.rate_limit_login_failures_per_10min, 600)
+        if wait:
+            raise limited(wait)
     if not verify_token(body.token, s.admin_token_hash):
+        limiter.record(key, 600)  # only failures count, so a legitimate login is never throttled by its own hits
         raise ApiError(ErrorCode.UNAUTHENTICATED)
     with request.app.state.db.tx() as conn:
         sid, exp = create_session(conn, s, Principal("admin"))
