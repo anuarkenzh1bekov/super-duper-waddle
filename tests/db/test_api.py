@@ -255,7 +255,10 @@ def test_share_link_lifecycle_and_idor_matrix(env):
 
     # media access check for Caddy
     fwd = lambda m: {"x-forwarded-uri": f"/media/matches/{m}/video/x.bin"}  # noqa: E731
-    assert guest.get("/internal/media-auth", headers=fwd(m1)).status_code == 200
+    ok = guest.get("/internal/media-auth", headers=fwd(m1))
+    assert ok.status_code == 200 and "X-Amz-Signature=" in ok.headers["x-af-signed-query"]
+    enc = {"x-forwarded-uri": f"/media/matches/{m1}/%2e%2e/{m2}/x"}
+    assert guest.get("/internal/media-auth", headers=enc).status_code == 403
     assert guest.get("/internal/media-auth", headers=fwd(m2)).status_code == 403
     assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run2}/proxy/a/proxy.mp4"}).status_code == 403
     assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run1}/proxy/a/proxy.mp4"}).status_code == 200

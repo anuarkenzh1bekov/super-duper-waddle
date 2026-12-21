@@ -43,3 +43,14 @@ addopts = "-q"
 markers = [
   "db: needs a real Postgres (set AF_TEST_PG_DSN or start the embedded one, see scripts/dev-postgres.sh)",
 ]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["infra"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008"]  # B008: FastAPI's Depends() in defaults is the idiom
+
+[tool.ruff.lint.isort]
+known-first-party = ["af_common", "af_contracts", "af_sports", "af_api", "af_pipeline", "af_agent"]

@@ -4,10 +4,10 @@ import psycopg
 import pytest
 
 from af_common.runs import create_run
+from af_contracts import STAGES
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import Fenced, StageResult
 from af_pipeline.watchdog import sweep
-from af_contracts import STAGES
 from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
 
 pytestmark = pytest.mark.db

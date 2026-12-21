@@ -128,12 +128,18 @@ def validate_asset(db: Database, settings: Settings, prober: Prober, asset_id: s
     return "ready" if ok else "rejected"
 
 
-def sweep_stuck_validations(db: Database, settings: Settings, prober: Prober, older_than_seconds: int = 300) -> int:
-    """Safety net for a lost validation task: files stuck in ``validating`` longer than the threshold."""
+def stuck_validation_ids(db: Database, older_than_seconds: int = 300) -> list[str]:
+    """Files stuck in ``validating`` longer than the threshold (the validation task was lost)."""
     with db.tx() as conn:
-        ids = [r["id"] for r in conn.execute(
+        return [str(r["id"]) for r in conn.execute(
             "select id from core.video_asset where status='validating'"
             " and uploaded_at < now() - make_interval(secs => %s)", [older_than_seconds])]
+
+
+def sweep_stuck_validations(db: Database, settings: Settings, prober: Prober, older_than_seconds: int = 300) -> int:
+    """Validate stuck files in the calling process. Blocking: never call it from the scheduler loop
+    (ffprobe can take a minute per file); the scheduler re-enqueues the task instead."""
+    ids = stuck_validation_ids(db, older_than_seconds)
     for i in ids:
-        validate_asset(db, settings, prober, str(i))
+        validate_asset(db, settings, prober, i)
     return len(ids)

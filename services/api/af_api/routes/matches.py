@@ -8,12 +8,12 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
-from af_common.ids import new_id
-from af_contracts import ErrorCode
-from af_sports import get_sport
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
 from af_api.security import Principal, admin_only, current_principal
+from af_common.ids import new_id
+from af_contracts import ErrorCode
+from af_sports import get_sport
 
 router = APIRouter(prefix="/v1", tags=["matches"])
 

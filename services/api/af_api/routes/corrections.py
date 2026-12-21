@@ -7,10 +7,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
-from af_contracts import ErrorCode
 from af_api.errors import ApiError
 from af_api.routes.matches import get_match_or_404
-from af_api.security import Principal, admin_only, current_principal
+from af_api.security import Principal, admin_only
+from af_contracts import ErrorCode
 
 router = APIRouter(prefix="/v1", tags=["corrections"])
 EDITABLE = {"type_code", "t_ms", "team_side", "x_cm", "y_cm", "outcome"}

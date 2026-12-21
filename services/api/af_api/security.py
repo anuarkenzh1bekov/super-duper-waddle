@@ -9,10 +9,10 @@ from datetime import UTC, datetime, timedelta
 from fastapi import Request
 from fastapi.responses import Response
 
+from af_api.errors import ApiError
 from af_common.settings import Settings
 from af_common.tokens import generate_token, hash_token, verify_token
 from af_contracts import ErrorCode
-from af_api.errors import ApiError
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 CSRF_HEADER = "x-af-csrf"

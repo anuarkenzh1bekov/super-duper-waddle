@@ -69,6 +69,7 @@ class StageRunner:
             return self._finish(sr, attempt, impl, ctx, result)
         except Fenced:
             log.warning("stage attempt fenced", extra={"stage_run_id": str(sr["id"]), "attempt": attempt})
+            self._drop_attempt_files(sr, attempt)
             return "fenced"
         except PermanentStageError as e:
             return self._fail(sr, attempt, e, permanent=True)
@@ -78,6 +79,13 @@ class StageRunner:
         finally:
             stop_hb.set()
             hb.join(timeout=5)
+
+    def _drop_attempt_files(self, sr: dict, attempt: int) -> None:
+        """A fenced attempt never became the result: its files are garbage (the prefix is the attempt's own)."""
+        try:
+            self.store.delete_prefix(attempt_prefix(str(sr["run_id"]), sr["stage"], attempt))
+        except Exception:  # noqa: BLE001 - best effort; the run prefix is removed with the match anyway
+            log.warning("could not delete fenced attempt files", exc_info=True)
 
     # ------------------------------------------------------------------ claim
     def _claim(self, stage_run_id: str):

@@ -59,3 +59,7 @@ def process_outbox_task() -> int:
 
 def enqueue_stage(stage_run_id: str, queue: str) -> None:
     app.send_task(TASK_RUN_STAGE, args=[stage_run_id], queue=queue)
+
+
+def enqueue_validation(asset_id: str) -> None:
+    app.send_task(TASK_VALIDATE_VIDEO, args=[asset_id], queue="cpu")

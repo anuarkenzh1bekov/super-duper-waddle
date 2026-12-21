@@ -1,7 +1,6 @@
 import pytest
 
-from af_contracts import (STAGE_DEFS, STAGES, Queue, deps_of, downstream_of, queue_of, ready_stages,
-                          validate_graph)
+from af_contracts import STAGE_DEFS, STAGES, Queue, deps_of, downstream_of, queue_of, ready_stages, validate_graph
 
 
 def test_graph_is_valid_and_topological():

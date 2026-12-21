@@ -7,11 +7,10 @@ verifier can substitute them by path. Row counts are capped; a capped result say
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
 from typing import Any
 
-from af_agent.model import (DataBackend, Event, EventFilter, FollowedBySpec, Period, ToolError, ToolResult)
-from af_agent.verdict import (VerdictPolicy, add_quality_caveat, decide_proportions, with_sensitivity)
+from af_agent.model import DataBackend, Event, EventFilter, FollowedBySpec, ToolError, ToolResult
+from af_agent.verdict import VerdictPolicy, add_quality_caveat, decide_proportions, with_sensitivity
 from af_agent.verifier import result_id
 from af_sports import get_sport
 

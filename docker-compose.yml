@@ -37,7 +37,7 @@ services:
     networks: [internal]
 
   minio:
-    image: minio/minio:latest
+    image: minio/minio:latest  # TODO: pin a verified tag or digest
     restart: unless-stopped
     command: [server, /data]
     environment:
@@ -47,14 +47,14 @@ services:
     ports: ["127.0.0.1:9000:9000"]  # dev: the browser uploads video straight to MinIO via presigned URLs
     networks: [internal, default]
 
-  # The bucket is readable anonymously ONLY inside the network: Caddy serves files after the access check in api.
-  # MinIO is not published externally (except the dev port above). In production, replace with signed requests.
+  # The bucket is private. Caddy serves files after the access check in api, which returns a short-lived
+  # signed query for that one object (see /internal/media-auth and infra/caddy/Caddyfile).
   minio-init:
-    image: minio/mc:latest
+    image: minio/mc:latest  # TODO: pin together with minio
     restart: "no"
     entrypoint: >
       /bin/sh -c "mc alias set local http://minio:9000 $$AF_S3_ACCESS_KEY $$AF_S3_SECRET_KEY &&
-      mc mb --ignore-existing local/actionflow && mc anonymous set download local/actionflow"
+      mc mb --ignore-existing local/actionflow && mc anonymous set none local/actionflow"
     environment:
       AF_S3_ACCESS_KEY: ${AF_S3_ACCESS_KEY:?set in .env}
       AF_S3_SECRET_KEY: ${AF_S3_SECRET_KEY:?set in .env}

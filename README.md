@@ -34,4 +34,6 @@ docker compose up --build
 ## Known deviations from the plan
 * Migrations use our own runner over SQL files (`af_common.migrate`), not Alembic. The migrations are plain SQL.
 * Mock-stage artifacts are JSON. Real stages will write Parquet (the "file name to content" contract is the same).
-* Rate limiting is not implemented in the app. It is expected at the Caddy or edge level.
+* Rate limits are in the app but in memory, per api process (`af_api/ratelimit.py`). That is correct for the single api instance of the MVP; with several instances move the counters to Redis.
+* The MinIO bucket is private. Media is served by Caddy after `forward_auth` to `/internal/media-auth`, which returns a 60-second signed query for exactly that object. The Caddy part was written without a Docker daemon and is not verified by a real run.
+* Dependencies are ranges, not a lock file, and the `minio` images are `latest` (see the TODO in `docker-compose.yml`). CI runs `ruff` and an advisory `pip-audit`.

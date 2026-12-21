@@ -2,7 +2,8 @@ import math
 
 import pytest
 
-from af_agent import stats, verdict as V
+from af_agent import stats
+from af_agent import verdict as V
 from af_agent.verifier import VerifyError, render, result_id
 
 

@@ -3,17 +3,18 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import timedelta
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from af_common.ids import new_id
-from af_common.tokens import generate_token, hash_token
-from af_contracts import ErrorCode
 from af_api.errors import ApiError
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only, create_session, now, resolve_principal, set_session_cookie
+from af_common.ids import new_id
+from af_common.tokens import generate_token, hash_token
+from af_contracts import ErrorCode
 
 router = APIRouter(tags=["share"])
 
@@ -99,4 +100,11 @@ def media_auth(request: Request):
         if not row:
             return Response(status_code=403)
         match_id = str(row["match_id"])
-    return Response(status_code=200 if p.can_access(match_id) else 403)
+    if not p.can_access(match_id):
+        return Response(status_code=403)
+    # the bucket is private: the proxy forwards the file request with this short-lived signature
+    key = unquote(uri.split("?")[0])[len("/media/"):]
+    if ".." in key.split("/") or not key.startswith(f"{kind}/{ident}/"):  # encoded traversal
+        return Response(status_code=403)
+    query = request.app.state.s3.presign_get_query(key, ttl=60)
+    return Response(status_code=200, headers={"X-Af-Signed-Query": query})

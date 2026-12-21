@@ -1,13 +1,6 @@
 """Shared contracts between services: stages, run events, error codes."""
 
 from af_contracts.errors import ErrorCode, RejectCode, WarningCode
-from af_contracts.tasks import (
-    QUEUE_CPU,
-    QUEUE_GPU,
-    TASK_PROCESS_OUTBOX,
-    TASK_RUN_STAGE,
-    TASK_VALIDATE_VIDEO,
-)
 from af_contracts.limits import MAX_QUESTION_CHARS
 from af_contracts.runevents import TERMINAL_KINDS, RunEventKind
 from af_contracts.stages import (
@@ -24,6 +17,13 @@ from af_contracts.stages import (
     queue_of,
     ready_stages,
     validate_graph,
+)
+from af_contracts.tasks import (
+    QUEUE_CPU,
+    QUEUE_GPU,
+    TASK_PROCESS_OUTBOX,
+    TASK_RUN_STAGE,
+    TASK_VALIDATE_VIDEO,
 )
 
 __all__ = [

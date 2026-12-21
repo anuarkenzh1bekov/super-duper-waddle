@@ -8,13 +8,13 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from af_common.ids import new_id
-from af_contracts import ErrorCode
 from af_api.errors import ApiError
-from af_api.ratelimit import upload_limit
 from af_api.idempotency import run_idempotent
+from af_api.ratelimit import upload_limit
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only
+from af_common.ids import new_id
+from af_contracts import ErrorCode
 
 router = APIRouter(prefix="/v1", tags=["uploads"])
 MAX_PARTS = 10_000

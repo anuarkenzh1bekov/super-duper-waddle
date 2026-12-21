@@ -1,7 +1,7 @@
+from af_common.db import scope_value
 from af_common.hashing import canonical_json, sha256_bytes, stable_hash
 from af_common.ids import new_id
 from af_common.tokens import generate_token, hash_token, verify_token
-from af_common.db import scope_value
 
 
 def test_stable_hash_ignores_key_order():

@@ -27,7 +27,12 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install
-        run: pip install -e ".[all]" pglast
+        run: pip install -e ".[all]" pglast ruff pip-audit
+      - name: Lint
+        run: ruff check .
+      - name: Dependency audit
+        run: pip-audit --skip-editable
+        continue-on-error: true  # advisory: a new CVE in a dependency must not block unrelated work
       - name: Unit and database tests
         run: pytest tests -q -p no:warnings -ra --junitxml=junit.xml
       - name: Report failures as annotations

@@ -118,6 +118,14 @@ class S3Client:
             ExpiresIn=ttl or self.presign_ttl,
         )
 
+    def presign_get_query(self, key: str, ttl: int = 60) -> str:
+        """Query string of a short-lived signed GET for the INTERNAL endpoint (Host = the MinIO address).
+
+        The proxy appends it to the request it forwards to MinIO, so the bucket can stay private."""
+        url = self._c.generate_presigned_url(
+            "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=ttl)
+        return url.split("?", 1)[1]
+
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
         token = None

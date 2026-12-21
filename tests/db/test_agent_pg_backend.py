@@ -48,7 +48,7 @@ def test_toolbox_runs_on_the_postgres_backend(setup):
 def test_other_matches_are_invisible_to_the_backend(setup, pg):
     _, mid, agent_db = setup
     with pytest.raises(LookupError):
-        PgBackend(agent_db, new_id()).sport
+        _ = PgBackend(agent_db, new_id()).sport
     # the same role with a scope for another match returns no events of this one
     other = seed_match(pg)
     assert PgBackend(agent_db, other).events() == []

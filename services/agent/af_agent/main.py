@@ -27,5 +27,5 @@ def create() -> FastAPI:
 
 
 def _checked(backend: PgBackend) -> PgBackend:
-    backend.sport  # raises LookupError when the match is not visible, which the service maps to 404
+    _ = backend.sport  # raises LookupError when the match is not visible, which the service maps to 404
     return backend

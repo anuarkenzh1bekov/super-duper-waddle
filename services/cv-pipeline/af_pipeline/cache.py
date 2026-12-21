@@ -15,8 +15,8 @@ from typing import Any
 import psycopg
 
 from af_common.hashing import stable_hash
-from af_pipeline.store import MANIFEST, SUCCESS, ArtifactStore
 from af_pipeline.stages.base import StageImpl
+from af_pipeline.store import MANIFEST, SUCCESS, ArtifactStore
 
 
 def compute_cache_key(

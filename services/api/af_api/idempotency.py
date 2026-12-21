@@ -8,10 +8,10 @@ from typing import Any
 from fastapi import Request
 from psycopg.types.json import Jsonb
 
-from af_common.hashing import stable_hash
-from af_contracts import ErrorCode
 from af_api.errors import ApiError
 from af_api.security import Principal
+from af_common.hashing import stable_hash
+from af_contracts import ErrorCode
 
 
 def run_idempotent(request: Request, conn, principal: Principal, endpoint: str, body: Any,
@@ -22,6 +22,10 @@ def run_idempotent(request: Request, conn, principal: Principal, endpoint: str, 
     if len(key) > 200:
         raise ApiError(ErrorCode.VALIDATION, {"field": "Idempotency-Key"})
     req_hash = stable_hash(body)
+    # serialize concurrent requests with the same key: the second one waits for the first commit and then
+    # sees its stored response instead of repeating the side effects (S3 multipart, run creation)
+    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                 [f"{principal.subject}|{endpoint}|{key}"])
     row = conn.execute(
         "select request_hash, status_code, response from core.idempotency_key"
         " where principal=%s and key=%s and endpoint=%s", [principal.subject, key, endpoint]).fetchone()

@@ -25,7 +25,6 @@ def test_migrations_parse_with_postgres_parser():
 
 
 def test_security_definer_functions_pin_search_path():
-    pglast = pytest.importorskip("pglast")
     text = Path(__file__).parents[2].joinpath("infra/migrations/versions/0004_functions_grants.sql").read_text()
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
     n_def = text.lower().count("security definer")

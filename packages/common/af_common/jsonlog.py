@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any
 
-_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("af_log_ctx", default={})
+_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("af_log_ctx", default={})  # noqa: B039 - never mutated in place, always replaced via set()
 
 _REDACT_KEYS = {"token", "authorization", "cookie", "password", "secret", "api_key", "x-api-key"}
 _STD = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message", "asctime"}

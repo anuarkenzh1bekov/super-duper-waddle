@@ -30,12 +30,15 @@
 	handle /media/* {
 		# route keeps the directive order: forward_auth must see the original URI before it is rewritten
 		route {
+			request_header -X-Af-Signed-Query   # a client must never supply its own signature
 			forward_auth api:8000 {
 				uri /internal/media-auth
-				copy_headers Cookie
+				copy_headers Cookie X-Af-Signed-Query
 			}
+			# the bucket is private: api returns a short-lived signature for exactly this object
 			uri strip_prefix /media
-			rewrite * /{$AF_S3_BUCKET:actionflow}{uri}
+			rewrite * /{$AF_S3_BUCKET:actionflow}{path}?{http.request.header.X-Af-Signed-Query}
+			request_header -X-Af-Signed-Query
 			reverse_proxy minio:9000 {
 				header_up Host minio:9000
 			}

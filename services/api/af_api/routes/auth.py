@@ -4,11 +4,11 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from af_common.tokens import hash_token, verify_token
-from af_contracts import ErrorCode
 from af_api.errors import ApiError
 from af_api.ratelimit import client_ip, limited
 from af_api.security import Principal, create_session, current_principal, set_session_cookie
+from af_common.tokens import hash_token, verify_token
+from af_contracts import ErrorCode
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 

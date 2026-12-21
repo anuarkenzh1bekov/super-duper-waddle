@@ -10,13 +10,13 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from af_common.runs import create_run
-from af_contracts import TERMINAL_KINDS, ErrorCode
-from af_sports import plugin_version
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only, current_principal
+from af_common.runs import create_run
+from af_contracts import TERMINAL_KINDS, ErrorCode
+from af_sports import plugin_version
 
 router = APIRouter(prefix="/v1", tags=["runs"])
 ALLOWED_OVERRIDES = {"analysis_fps", "chunk_ms", "mock"}
@@ -151,6 +151,66 @@ def _sse(kind: str, data: dict, event_id: int | None = None) -> str:
     return f"{head}event: {kind}\ndata: {json.dumps(data, default=str, ensure_ascii=False)}\n\n"
 
 
+class RunEventHub:
+    """One poller per api process instead of one DB poll per SSE client.
+
+    Subscribers register a run id and get an ``asyncio.Event`` that fires when that run has a new
+    ``run_event`` row. The poller asks the DB for the newest event id of all watched runs in ONE query
+    per second, and a client touches the DB only when something actually happened.
+    """
+
+    def __init__(self, db, interval: float = 1.0) -> None:
+        self.db, self.interval = db, interval
+        self._subs: dict[uuid.UUID, set[asyncio.Event]] = {}
+        self._seen: dict[uuid.UUID, int] = {}
+        self._task: asyncio.Task | None = None
+
+    def _latest(self, run_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+        with self.db.tx() as conn:
+            return {r["run_id"]: r["m"] for r in conn.execute(
+                "select run_id, max(id) as m from perception.run_event where run_id = any(%s) group by run_id",
+                [run_ids])}
+
+    async def _loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.interval)
+            watched = list(self._subs)
+            if not watched:
+                continue
+            try:
+                latest = await asyncio.to_thread(self._latest, watched)
+            except Exception:  # noqa: BLE001 - transient DB failure: clients keep waiting, next tick retries
+                continue
+            for rid, m in latest.items():
+                if m > self._seen.get(rid, 0):
+                    self._seen[rid] = m
+                    for ev in self._subs.get(rid, ()):
+                        ev.set()
+
+    def subscribe(self, run_id: uuid.UUID) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._task is None or self._task.done() or self._task.get_loop() is not loop:
+            self._task = loop.create_task(self._loop())
+        ev = asyncio.Event()
+        self._subs.setdefault(run_id, set()).add(ev)
+        return ev
+
+    def unsubscribe(self, run_id: uuid.UUID, ev: asyncio.Event) -> None:
+        subs = self._subs.get(run_id)
+        if subs:
+            subs.discard(ev)
+            if not subs:
+                del self._subs[run_id]
+                self._seen.pop(run_id, None)
+
+
+def _hub(request: Request) -> RunEventHub:
+    hub = getattr(request.app.state, "run_hub", None)
+    if hub is None:
+        hub = request.app.state.run_hub = RunEventHub(request.app.state.db)
+    return hub
+
+
 @router.get("/runs/{run_id}/events")
 async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     db = request.app.state.db
@@ -182,21 +242,31 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
             yield _sse("run.snapshot", snap)
             if terminal_status:
                 return
+        hub = _hub(request)
+        ev = hub.subscribe(run_id)
         deadline, last_ping = time.monotonic() + 6 * 3600, time.monotonic()
-        while time.monotonic() < deadline:
-            if await request.is_disconnected():
-                return
-            events = await asyncio.to_thread(poll, cursor)
-            for e in events:
-                cursor = e["id"]
-                yield _sse(e["kind"], {"stage": e["stage"], "payload": e["payload"], "at": e["at"]}, e["id"])
-                if e["kind"] in TERMINAL_KINDS:
+        try:
+            while time.monotonic() < deadline:
+                if await request.is_disconnected():
                     return
-            if not events:
-                if time.monotonic() - last_ping > 15:
-                    last_ping = time.monotonic()
-                    yield ": ping\n\n"
-                await asyncio.sleep(1.0)
+                ev.clear()
+                # the first pass always reads: events between the snapshot and the subscription are not signalled
+                events = await asyncio.to_thread(poll, cursor)
+                for e in events:
+                    cursor = e["id"]
+                    yield _sse(e["kind"], {"stage": e["stage"], "payload": e["payload"], "at": e["at"]}, e["id"])
+                    if e["kind"] in TERMINAL_KINDS:
+                        return
+                if events:
+                    continue
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=5.0)
+                except TimeoutError:
+                    if time.monotonic() - last_ping > 15:
+                        last_ping = time.monotonic()
+                        yield ": ping\n\n"
+        finally:
+            hub.unsubscribe(run_id, ev)
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

@@ -1,9 +1,9 @@
+import psycopg
 import pytest
 
+from af_common.ids import new_id
 from af_pipeline.validate import MockProber, validate_asset
 from tests.helpers import make_engine, seed_match
-from af_common.ids import new_id
-import psycopg
 
 pytestmark = pytest.mark.db
 
