@@ -73,7 +73,7 @@ def test_sensitivity_and_caveat():
 def test_render_substitutes_and_rejects_invented_numbers():
     res = {"abc": {"rate": 0.667, "n": 12, "nested": {"x": [7, 8]}}}
     assert render("Rate {{abc:$.rate}} of {{abc:$.n}} episodes, {{abc:$.nested.x[1]}}.", res) == \
-        "Rate 0.7 of 12 episodes, 8."
+        "Rate 66.7% of 12 episodes, 8."
     with pytest.raises(VerifyError) as e:
         render("About 70% of episodes", res)
     assert e.value.code == "bare_number"

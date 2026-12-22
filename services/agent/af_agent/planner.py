@@ -75,7 +75,8 @@ PLAN_SYSTEM = (
 )
 TEXT_SYSTEM = (
     "Write a short answer for a coach. Refer to numbers ONLY as placeholders {{result_id:$.path}} using the "
-    "results provided. Do not write any digit yourself. Plain text, no markdown."
+    "results provided. Do not write any digit yourself. Do not state or hint at a verdict (confirmed, "
+    "not confirmed, insufficient data): the verdict line is added separately. Plain text, no markdown."
 )
 
 
@@ -115,10 +116,20 @@ def fallback_text(kind: str, main_id: str | None, main: dict[str, Any] | None) -
         def ph(path: str) -> str:
             return "{{" + main_id + ":$.data." + path + "}}"
 
-        return (f"Verdict: {ph('verdict')} (reason: {ph('reason')}). "
-                f"Group rate {ph('group.rate')} over {ph('group.n')} episodes, baseline rate "
-                f"{ph('baseline.rate')} over {ph('baseline.n')} episodes.")
+        return verdict_line(main_id) + " " + (
+            f"Group rate {ph('group.rate')} over {ph('group.n')} episodes, baseline rate "
+            f"{ph('baseline.rate')} over {ph('baseline.n')} episodes.")
     return "The requested data was computed. See the attached results."
+
+
+def verdict_line(main_id: str) -> str:
+    """Verdict and both rates, worded by code. Always shown, so the reader sees the real group and baseline
+    numbers even if the LLM text mixes them up."""
+    def ph(path: str) -> str:
+        return "{{" + main_id + ":$.data." + path + "}}"
+
+    return (f"Verdict: {ph('verdict')} (reason: {ph('reason')}); group {ph('group.rate')} "
+            f"({ph('group.k')}/{ph('group.n')}), baseline {ph('baseline.rate')} ({ph('baseline.k')}/{ph('baseline.n')}).")
 
 
 class Agent:
@@ -183,9 +194,12 @@ class Agent:
             draft = self.llm.complete(TEXT_SYSTEM, json.dumps({"question": question, "kind": plan.kind,
                                                                "results": digest}, ensure_ascii=False))
             try:
-                return render(draft, results), "llm"
+                body = render(draft, results, forbid_verdict_words=True)
             except VerifyError:
                 continue
+            if main is not None:
+                body = render(verdict_line(main.result_id), results) + " " + body
+            return body, "llm"
         main_id = main.result_id if main else None
         return render(fallback_text(plan.kind, main_id, main.as_dict() if main else None), results), "template"
 

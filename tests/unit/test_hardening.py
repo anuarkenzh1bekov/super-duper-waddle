@@ -62,3 +62,40 @@ def test_signed_media_query_targets_internal_host_and_is_short_lived():
     q = S3Client(s).presign_get_query("runs/abc/proxy/a1/proxy.mp4", ttl=60)
     assert "X-Amz-Signature=" in q and "X-Amz-Expires=60" in q
     assert "?" not in q
+
+
+def test_failed_upload_creation_aborts_the_s3_multipart():
+    from fastapi.testclient import TestClient
+
+    from af_api.app import create_app
+    from af_common.tokens import hash_token
+
+    class FakeS3:
+        aborted: list = []
+
+        def ensure_bucket(self): ...
+        def create_multipart(self, key, ct): return "mp-1"
+        def abort_multipart(self, key, uid): self.aborted.append((key, uid))
+
+    class BoomDb:
+        @contextmanager
+        def tx(self, scope=None):
+            class C:
+                def execute(self, sql, args=None):
+                    class R:
+                        def fetchone(s):
+                            if "from core.match" in sql:
+                                return {"id": args[0]}
+                            return None
+                    if "insert into core.upload_session" in sql:
+                        raise RuntimeError("db down")
+                    return R()
+            yield C()
+
+    s3 = FakeS3()
+    app = create_app(Settings(admin_token_hash=hash_token("t"), rate_limit_enabled=False), db=BoomDb(), s3=s3,
+                     tasks=object(), agent=object())
+    with TestClient(app, raise_server_exceptions=False) as c:
+        r = c.post(f"/v1/matches/{uuid.uuid4()}/uploads", json={"filename": "a.mp4", "size_bytes": 10},
+                   headers={"authorization": "Bearer t"})
+    assert r.status_code == 500 and len(s3.aborted) == 1 and s3.aborted[0][1] == "mp-1"

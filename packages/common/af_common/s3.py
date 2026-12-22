@@ -3,6 +3,7 @@ everything else (artifacts, clips) is read and written by the services."""
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import boto3
@@ -41,6 +42,18 @@ class S3Client:
             self._c.head_bucket(Bucket=self.bucket)
         except ClientError:
             self._c.create_bucket(Bucket=self.bucket)
+        self._abort_stale_multiparts()
+
+    def _abort_stale_multiparts(self, days: int = 3) -> None:
+        """Safety net: incomplete multipart uploads (abandoned or orphaned) are removed by the store itself."""
+        try:
+            self._c.put_bucket_lifecycle_configuration(
+                Bucket=self.bucket,
+                LifecycleConfiguration={"Rules": [{
+                    "ID": "abort-incomplete-multipart", "Status": "Enabled", "Filter": {"Prefix": ""},
+                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": days}}]})
+        except ClientError:  # a store without lifecycle support must not stop the service from starting
+            logging.getLogger("af.s3").warning("could not set the multipart lifecycle rule", exc_info=True)
 
     # --- multipart ---
     def create_multipart(self, key: str, content_type: str = "application/octet-stream") -> str:

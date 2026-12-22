@@ -34,7 +34,8 @@ def test_happy_path_llm_text_with_placeholders():
     llm2 = FakeLLM(plan_json(), f"Yes, the group rate is {{{{{rid}:$.data.group.rate}}}}.")
     ans = Agent(llm2).ask("Do we concede shots after losing the ball?", make())
     assert ans.status == "answered" and ans.text_source == "llm"
-    assert ans.text == "Yes, the group rate is 0.8." and ans.llm_calls == 2
+    assert ans.text.startswith("Verdict: confirmed (reason: effect_above_threshold); group 75.0%")
+    assert ans.text.endswith("Yes, the group rate is 75.0%.") and ans.llm_calls == 2
     assert (ans.verdict, ans.reason) == ("confirmed", "effect_above_threshold")
     assert ans.assumptions == [{"code": "window_ms", "value": 5000}]
 
@@ -97,3 +98,10 @@ def test_question_length_is_limited_and_the_model_never_sees_raw_results_numbers
     Agent(llm).ask("q", make())
     text_prompt = llm.prompts[1][1]
     assert "\"rate\"" not in text_prompt and "0.75" not in text_prompt  # only paths are shown, not values
+
+
+def test_llm_text_that_states_a_verdict_is_rejected():
+    llm = FakeLLM(plan_json(), "The hypothesis is not confirmed.", "Looks inconclusive to me.")
+    ans = Agent(llm).ask("q", make())
+    assert ans.text_source == "template" and ans.verdict == "confirmed"
+    assert "inconclusive" not in ans.text

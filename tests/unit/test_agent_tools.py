@@ -82,7 +82,7 @@ def test_compare_cohorts_confirms_a_real_effect():
     assert d["diff_pp"] == pytest.approx(50.0) and d["ci_low_pp"] > 0 and d["p_value"] < 0.001
     text = render("Group {{%s:$.data.group.rate}} vs baseline {{%s:$.data.baseline.rate}}, verdict {{%s:$.data.verdict}}"
                   % ((r.result_id,) * 3), {r.result_id: r.as_dict()})
-    assert text == "Group 0.8 vs baseline 0.2, verdict confirmed"
+    assert text == "Group 75.0% vs baseline 25.0%, verdict confirmed"
 
 
 def test_sensitivity_flags_dependence_on_low_confidence_events():

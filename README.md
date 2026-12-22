@@ -17,7 +17,7 @@ There are no ML models or agent yet. Architecture and decisions: [docs/architect
 
 ## Tests
 ```bash
-python -m venv .venv && . .venv/bin/activate && pip install -e ".[all]"
+python -m venv .venv && . .venv/bin/activate && pip install -c constraints.txt -e ".[all]"
 pytest tests/unit                       # no DB needed
 AF_TEST_PG_DSN="host=127.0.0.1 port=5432 user=postgres dbname=postgres" pytest tests   # + tests against a real DB
 ```
@@ -36,4 +36,4 @@ docker compose up --build
 * Mock-stage artifacts are JSON. Real stages will write Parquet (the "file name to content" contract is the same).
 * Rate limits are in the app but in memory, per api process (`af_api/ratelimit.py`). That is correct for the single api instance of the MVP; with several instances move the counters to Redis.
 * The MinIO bucket is private. Media is served by Caddy after `forward_auth` to `/internal/media-auth`, which returns a 60-second signed query for exactly that object. The Caddy part was written without a Docker daemon and is not verified by a real run.
-* Dependencies are ranges, not a lock file, and the `minio` images are `latest` (see the TODO in `docker-compose.yml`). CI runs `ruff` and an advisory `pip-audit`.
+* Dependency versions are pinned in `constraints.txt` (regenerate it with `pip freeze --exclude-editable` after an upgrade); the `minio` images are still `latest` (see the TODO in `docker-compose.yml`). CI runs `ruff` and an advisory `pip-audit`.

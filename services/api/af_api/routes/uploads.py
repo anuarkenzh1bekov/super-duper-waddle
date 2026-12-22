@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import logging
 import math
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from af_api.errors import ApiError
@@ -55,6 +57,22 @@ def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Prin
         raise ApiError(ErrorCode.UPLOAD_TOO_LARGE, {"max_bytes": s.max_upload_bytes})
     db, s3 = request.app.state.db, request.app.state.s3
 
+    created: list[tuple[str, str]] = []  # (key, upload id) of multiparts opened by this request
+
+    try:
+        status, resp = _create_upload(request, body, match_id, p, db, s3, s, created)
+    except BaseException:
+        # the DB transaction rolled back, so nothing refers to the S3 multipart: abort it instead of leaking it
+        for key, uid in created:
+            try:
+                s3.abort_multipart(key, uid)
+            except Exception:  # noqa: BLE001 - best effort; the bucket lifecycle rule is the safety net
+                logging.getLogger("af.api").warning("could not abort orphan multipart", exc_info=True)
+        raise
+    return JSONResponse(resp, status_code=status)
+
+
+def _create_upload(request, body, match_id, p, db, s3, s, created):
     with db.tx() as conn:
         get_match_or_404(conn, p, match_id)
 
@@ -70,6 +88,7 @@ def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Prin
             part = max(s.upload_part_bytes, math.ceil(body.size_bytes / MAX_PARTS))
             key = f"matches/{match_id}/video/{uid}.bin"
             upload_id = s3.create_multipart(key, body.content_type)
+            created.append((key, upload_id))
             conn.execute(
                 "insert into core.upload_session (id, match_id, s3_key, s3_upload_id, filename, content_type,"
                 " size_bytes, part_size_bytes, expires_at) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -78,10 +97,7 @@ def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Prin
             return 201, {"upload_id": str(uid), "part_size_bytes": part,
                          "n_parts": math.ceil(body.size_bytes / part)}
 
-        status, resp = run_idempotent(request, conn, p, f"POST /matches/{match_id}/uploads",
-                                      body.model_dump(), do)
-    from fastapi.responses import JSONResponse
-    return JSONResponse(resp, status_code=status)
+        return run_idempotent(request, conn, p, f"POST /matches/{match_id}/uploads", body.model_dump(), do)
 
 
 @router.post("/uploads/{upload_id}/parts")
@@ -139,7 +155,6 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
     try:  # after commit; on failure the file stays in validating, the scheduler picks it up
         request.app.state.tasks.validate_video(str(aid))
     except Exception:  # noqa: BLE001
-        import logging
         logging.getLogger("af.api").exception("could not enqueue validation")
     return {"asset_id": str(aid), "status": "validating"}
 

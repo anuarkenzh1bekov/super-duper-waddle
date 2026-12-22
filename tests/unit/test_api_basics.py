@@ -101,3 +101,27 @@ def test_per_ip_limit_and_metrics_endpoint():
     assert 'af_api_requests_total{method="GET",route="/v1/auth/me",status="401"} 3.0' in body
     assert "af_api_request_seconds_bucket" in body
     assert "/v1/auth/me?" not in body  # labels use route templates, never raw URLs
+
+
+def test_security_headers_are_added_to_every_response(client):
+    r = client.get("/v1/auth/me")
+    assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"
+    assert r.headers["x-frame-options"] == "DENY" and r.headers["referrer-policy"] == "no-referrer"
+
+
+def test_ip_rate_limit_returns_429_with_retry_after():
+    app = create_app(Settings(admin_token_hash=hash_token(ADMIN), rate_limit_ip_per_minute=2))
+    c = TestClient(app)
+    assert [c.get("/v1/auth/me").status_code for _ in range(2)] == [401, 401]
+    r = c.get("/v1/auth/me")
+    assert r.status_code == 429 and r.json()["code"] == "rate_limited" and int(r.headers["retry-after"]) >= 1
+
+
+def test_guard_sweeps_idle_limiter_keys(monkeypatch):
+    import af_api.app as appmod
+    monkeypatch.setattr(appmod._Guard, "SWEEP_EVERY_S", -1)  # sweep on every request
+    app = create_app(Settings(admin_token_hash=hash_token(ADMIN)))
+    app.state.limiter.check("ip:old", 10, 60)
+    app.state.limiter._hits["ip:old"].clear()  # an idle key, as left behind by a one-time visitor
+    TestClient(app).get("/v1/auth/me")
+    assert "ip:old" not in app.state.limiter._hits
