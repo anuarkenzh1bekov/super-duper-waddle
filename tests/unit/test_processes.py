@@ -1,5 +1,7 @@
 """Entry points of the worker and the scheduler: they must import, be wired correctly and survive a full cycle."""
 
+import shutil
+import subprocess
 import threading
 
 import pytest
@@ -63,10 +65,13 @@ class FakeS3:
         return "http://127.0.0.1:9/none"
 
 
-def test_ffprobe_network_problem_is_not_the_fault_of_the_file():
+def test_ffprobe_network_problem_is_not_the_fault_of_the_file(monkeypatch):
     from botocore.exceptions import EndpointConnectionError
 
     from af_pipeline.validate import FfprobeProber, ProbeUnavailable
+
+    refused = subprocess.CompletedProcess([], 1, "", "[tcp @ 0x5] Connection to tcp://127.0.0.1:9 failed: Connection refused\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: refused)
 
     with pytest.raises(ProbeUnavailable, match="does not answer"):
         FfprobeProber(FakeS3(EndpointConnectionError(endpoint_url="http://minio"))).probe({"s3_key": "k"})
@@ -74,3 +79,11 @@ def test_ffprobe_network_problem_is_not_the_fault_of_the_file():
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
     with pytest.raises(ValueError, match="missing in the storage"):
         FfprobeProber(FakeS3(None)).probe({"s3_key": "k"})
+
+
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe is not installed here; it is part of the image")
+def test_messages_of_the_real_ffprobe_are_understood():
+    from af_pipeline.validate import FfprobeProber, ProbeUnavailable
+
+    with pytest.raises(ProbeUnavailable, match="could not download"):
+        FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
