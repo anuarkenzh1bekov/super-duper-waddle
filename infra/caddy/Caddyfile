@@ -1,12 +1,14 @@
-# Single entry point. Not verified in this environment (no caddy/docker).
+# Single entry point. AF_SITE_ADDRESS: ":80" for a local run, a domain name for https with an automatic certificate.
 {$AF_SITE_ADDRESS::80} {
-	# the link token must not end up in logs
+	# tokens must not end up in logs
 	log {
 		format filter {
 			wrap json
 			request>uri regexp "/v1/shared/[^/?]+" "/v1/shared/REDACTED"
+			request>uri regexp "\?.*" "?REDACTED"
 			request>headers>Cookie delete
 			request>headers>Authorization delete
+			resp_headers>Set-Cookie delete
 		}
 	}
 
@@ -15,9 +17,13 @@
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
+		-Server
 	}
 
 	handle /v1/* {
+		request_body {
+			max_size 2MB   # video goes to the storage, not through the api
+		}
 		reverse_proxy api:8000 {
 			flush_interval -1   # SSE without buffering
 		}
@@ -26,22 +32,53 @@
 		reverse_proxy api:8000
 	}
 
-	# heavy files: access is checked in api first, then bytes come from MinIO (Range is supported)
+	# Heavy files: access is checked in the api first, then the bytes come from MinIO (Range is supported).
 	handle /media/* {
-		# route keeps the directive order: forward_auth must see the original URI before it is rewritten
+		# route keeps the order of the directives: forward_auth must see the original address
 		route {
-			request_header -X-Af-Signed-Query   # a client must never supply its own signature
+			@write not method GET HEAD
+			respond @write 405
+
+			# a client must never supply its own signature
+			request_header -Authorization
+			request_header -X-Amz-Date
+			request_header -X-Amz-Content-Sha256
+			request_header -X-Amz-Security-Token
+			# the bucket is private: the api signs this one request and the signature never reaches the browser
 			forward_auth api:8000 {
 				uri /internal/media-auth
-				copy_headers Cookie X-Af-Signed-Query
+				copy_headers {
+					X-Af-Authorization>Authorization
+					X-Af-Date>X-Amz-Date
+					X-Af-Content-Sha256>X-Amz-Content-Sha256
+				}
 			}
-			# the bucket is private: api returns a short-lived signature for exactly this object
+			request_header -Cookie
 			uri strip_prefix /media
-			rewrite * /{$AF_S3_BUCKET:actionflow}{path}?{http.request.header.X-Af-Signed-Query}
-			request_header -X-Af-Signed-Query
+			rewrite * /actionflow{path}?
 			reverse_proxy minio:9000 {
-				header_up Host minio:9000
+				header_up Host minio:9000   # the signature covers the host
+				header_down -X-Amz-*
+				header_down -X-Minio-*
+				header_down Cache-Control "private, max-age=3600"
+				header_down Content-Security-Policy "default-src 'none'; sandbox"   # an uploaded file is never a page
 			}
 		}
+	}
+
+	# Video upload: the browser sends parts to addresses signed by the api (AF_S3_PRESIGN_ENDPOINT_URL is this site).
+	# MinIO checks the signature, which covers the host, so the Host header stays as it is.
+	handle /actionflow/matches/* {
+		@upload method PUT OPTIONS
+		handle @upload {
+			reverse_proxy minio:9000 {
+				header_up -Cookie
+			}
+		}
+		respond 405
+	}
+
+	handle {
+		respond 404
 	}
 }

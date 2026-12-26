@@ -1,29 +1,43 @@
-# Scaffold: postgres, redis, minio, migrate, api, scheduler, cpu/gpu workers, caddy.
-# Not run in this environment (no docker): only the YAML syntax was checked.
+# postgres, redis, minio, migrate, api, scheduler, cpu and gpu workers, agent, caddy.
+# First run: python scripts/make_env.py && docker compose up --build -d
 x-app: &app
   build: {context: ., dockerfile: infra/docker/Dockerfile}
+  image: actionflow-app
   restart: unless-stopped
+  init: true
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
+  pids_limit: 512
   networks: [internal]
 
+x-log-env: &log-env
+  AF_LOG_LEVEL: ${AF_LOG_LEVEL:-INFO}
+  AF_LOG_FORMAT: ${AF_LOG_FORMAT:-json}  # text is easier to read in `docker compose logs`
+
 x-common-env: &common-env
+  <<: *log-env
   AF_REDIS_URL: redis://redis:6379/0
   AF_S3_ENDPOINT_URL: http://minio:9000
   AF_S3_BUCKET: actionflow
-  AF_S3_ACCESS_KEY: ${AF_S3_ACCESS_KEY:?set in .env}
-  AF_S3_SECRET_KEY: ${AF_S3_SECRET_KEY:?set in .env}
-  AF_MOCK_STAGES: "true"
+
+x-started: &started
+  migrate: {condition: service_completed_successfully}
+  minio-init: {condition: service_completed_successfully}
+  redis: {condition: service_healthy}
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run python scripts/make_env.py}
       POSTGRES_DB: actionflow
     volumes: [pgdata:/var/lib/postgresql/data]
+    shm_size: 256m
+    mem_limit: 2g
+    stop_grace_period: 60s
     healthcheck:
       test: [CMD-SHELL, "pg_isready -U postgres -d actionflow"]
       interval: 5s
@@ -31,106 +45,179 @@ services:
     networks: [internal]
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     command: [redis-server, --save, "", --appendonly, "no"]  # queue is transport only, state lives in Postgres
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      retries: 20
     networks: [internal]
 
-  minio:
-    image: minio/minio:latest  # TODO: pin a verified tag or digest
+  # The images of MinIO on Docker Hub were removed; this is a build of the same server that also contains mc.
+  minio: &minio
+    image: cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     command: [server, /data]
     environment:
-      MINIO_ROOT_USER: ${AF_S3_ACCESS_KEY:?set in .env}
-      MINIO_ROOT_PASSWORD: ${AF_S3_SECRET_KEY:?set in .env}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?run python scripts/make_env.py}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?run python scripts/make_env.py}
+      MINIO_BROWSER: "off"
+      MINIO_API_CORS_ALLOW_ORIGIN: ${AF_FRONTEND_URL:-http://localhost:5173}
+      MINIO_API_STALE_UPLOADS_EXPIRY: 72h  # longer than AF_UPLOAD_SESSION_TTL_HOURS
     volumes: [miniodata:/data]
-    ports: ["127.0.0.1:9000:9000"]  # dev: the browser uploads video straight to MinIO via presigned URLs
-    networks: [internal, default]
-
-  # The bucket is private. Caddy serves files after the access check in api, which returns a short-lived
-  # signed query for that one object (see /internal/media-auth and infra/caddy/Caddyfile).
-  minio-init:
-    image: minio/mc:latest  # TODO: pin together with minio
-    restart: "no"
-    entrypoint: >
-      /bin/sh -c "mc alias set local http://minio:9000 $$AF_S3_ACCESS_KEY $$AF_S3_SECRET_KEY &&
-      mc mb --ignore-existing local/actionflow && mc anonymous set none local/actionflow"
-    environment:
-      AF_S3_ACCESS_KEY: ${AF_S3_ACCESS_KEY:?set in .env}
-      AF_S3_SECRET_KEY: ${AF_S3_SECRET_KEY:?set in .env}
-    depends_on: [minio]
+    mem_limit: 2g
+    healthcheck:
+      test: [CMD, mc, --config-dir, /tmp/mc, ready, local]
+      interval: 5s
+      retries: 20
     networks: [internal]
+
+  minio-init:
+    <<: *minio
+    restart: "no"
+    entrypoint: [/bin/sh, /init/init.sh]
+    command: []
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      API_ACCESS_KEY: ${AF_S3_API_ACCESS_KEY:?run python scripts/make_env.py}
+      API_SECRET_KEY: ${AF_S3_API_SECRET_KEY:?run python scripts/make_env.py}
+      PIPELINE_ACCESS_KEY: ${AF_S3_PIPELINE_ACCESS_KEY:?run python scripts/make_env.py}
+      PIPELINE_SECRET_KEY: ${AF_S3_PIPELINE_SECRET_KEY:?run python scripts/make_env.py}
+    volumes: [./infra/minio:/init:ro]
+    healthcheck: {disable: true}
+    depends_on: {minio: {condition: service_healthy}}
 
   migrate:
     <<: *app
     restart: "no"
     command: [python, -m, af_common.migrate]
     environment:
+      <<: *log-env
       AF_ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/actionflow
-      AF_DB_PASSWORD_API_RW: ${AF_DB_PASSWORD_API_RW:?set in .env}
-      AF_DB_PASSWORD_PIPELINE_RW: ${AF_DB_PASSWORD_PIPELINE_RW:?set in .env}
-      AF_DB_PASSWORD_AGENT_RO: ${AF_DB_PASSWORD_AGENT_RO:?set in .env}
-      AF_DB_PASSWORD_EVAL_RW: ${AF_DB_PASSWORD_EVAL_RW:?set in .env}
-      AF_DB_PASSWORD_METRICS_RO: ${AF_DB_PASSWORD_METRICS_RO:?set in .env}
-      AF_MIGRATIONS_DIR: /app/infra/migrations/versions
+      AF_DB_PASSWORD_API_RW: ${AF_DB_PASSWORD_API_RW:?run python scripts/make_env.py}
+      AF_DB_PASSWORD_PIPELINE_RW: ${AF_DB_PASSWORD_PIPELINE_RW:?run python scripts/make_env.py}
+      AF_DB_PASSWORD_AGENT_RO: ${AF_DB_PASSWORD_AGENT_RO:?run python scripts/make_env.py}
+      AF_DB_PASSWORD_EVAL_RW: ${AF_DB_PASSWORD_EVAL_RW:?run python scripts/make_env.py}
+      AF_DB_PASSWORD_METRICS_RO: ${AF_DB_PASSWORD_METRICS_RO:?run python scripts/make_env.py}
     depends_on: {postgres: {condition: service_healthy}}
 
   api:
     <<: *app
-    command: [uvicorn, af_api.app:create_app, --factory, --host, 0.0.0.0, --port, "8000"]
+    command: [uvicorn, af_api.app:create_app, --factory, --host, 0.0.0.0, --port, "8000", --no-server-header,
+              --timeout-graceful-shutdown, "10"]  # open event streams never end by themselves
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 1g
     environment:
       <<: *common-env
       AF_DATABASE_URL: postgresql://api_rw:${AF_DB_PASSWORD_API_RW}@postgres:5432/actionflow
-      AF_ADMIN_TOKEN_HASH: ${AF_ADMIN_TOKEN_HASH:?sha256 hex of the admin token}
-      AF_S3_PRESIGN_ENDPOINT_URL: ${AF_S3_PRESIGN_ENDPOINT_URL:-http://localhost:9000}
+      AF_S3_ACCESS_KEY: ${AF_S3_API_ACCESS_KEY}
+      AF_S3_SECRET_KEY: ${AF_S3_API_SECRET_KEY}
+      AF_S3_PRESIGN_ENDPOINT_URL: ${AF_S3_PRESIGN_ENDPOINT_URL:-http://localhost}  # the address of Caddy for browsers
+      AF_ADMIN_TOKEN_HASH: ${AF_ADMIN_TOKEN_HASH-}  # empty = nobody can log in as admin
       AF_FRONTEND_URL: ${AF_FRONTEND_URL:-http://localhost:5173}
+      AF_CORS_ORIGINS: '["${AF_FRONTEND_URL:-http://localhost:5173}"]'
       AF_COOKIE_SECURE: ${AF_COOKIE_SECURE:-true}
+      AF_TRUST_FORWARDED_FOR: "true"  # only Caddy can reach the api, and it sets the header itself
+      AF_ALLOW_FAILURE_INJECTION: ${AF_ALLOW_FAILURE_INJECTION:-false}
       AF_AGENT_URL: http://agent:8100
       AF_AGENT_SERVICE_TOKEN: ${AF_AGENT_SERVICE_TOKEN:-}
-    depends_on: {migrate: {condition: service_completed_successfully}}
+    healthcheck: &http-health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      start_period: 20s
+      retries: 4
+    depends_on: *started
 
   scheduler:
     <<: *app
     command: [python, -m, af_pipeline.scheduler]
+    mem_limit: 512m
     environment: &pipeline-env
       <<: *common-env
       AF_DATABASE_URL: postgresql://pipeline_rw:${AF_DB_PASSWORD_PIPELINE_RW}@postgres:5432/actionflow
+      AF_S3_ACCESS_KEY: ${AF_S3_PIPELINE_ACCESS_KEY}
+      AF_S3_SECRET_KEY: ${AF_S3_PIPELINE_SECRET_KEY}
       AF_ARTIFACT_ROOT: s3
-    depends_on: {migrate: {condition: service_completed_successfully}}
+      AF_MOCK_STAGES: "true"  # there are no models yet
+      AF_VIDEO_PROBE: ${AF_VIDEO_PROBE:-ffprobe}
+      AF_PIPELINE_VERSION: ${AF_PIPELINE_VERSION:-dev}
+    healthcheck:
+      <<: *http-health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=4)"]
+    depends_on: *started
 
-  worker-cpu:
+  worker-cpu: &worker
     <<: *app
-    command: [celery, -A, af_pipeline.celery_app, worker, -Q, cpu, -c, "2", --loglevel=INFO]
+    command: [celery, -A, af_pipeline.celery_app, worker, -Q, cpu, -c, "2", --without-gossip, --without-mingle]
+    mem_limit: 4g
+    stop_grace_period: 60s  # a stage that does not finish in time is started again by the watchdog
     environment: *pipeline-env
-    depends_on: {migrate: {condition: service_completed_successfully}}
+    healthcheck:
+      test: [CMD-SHELL, "celery -A af_pipeline.celery_app inspect ping -d celery@$$HOSTNAME -t 10 >/dev/null 2>&1"]
+      interval: 60s
+      timeout: 25s
+      start_period: 30s
+      retries: 3
+    depends_on: *started
 
   worker-gpu:
-    <<: *app
+    <<: *worker
     # one GPU task at a time; for real models add deploy.resources.reservations.devices
-    command: [celery, -A, af_pipeline.celery_app, worker, -Q, gpu, -c, "1", --loglevel=INFO]
-    environment: *pipeline-env
-    depends_on: {migrate: {condition: service_completed_successfully}}
+    command: [celery, -A, af_pipeline.celery_app, worker, -Q, gpu, -c, "1", --without-gossip, --without-mingle]
 
   agent:
     <<: *app
-    command: [uvicorn, af_agent.main:create, --factory, --host, 0.0.0.0, --port, "8100"]
+    command: [uvicorn, af_agent.main:create, --factory, --host, 0.0.0.0, --port, "8100", --no-server-header,
+              --timeout-graceful-shutdown, "30"]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 1g
+    stop_grace_period: 40s
     environment:
+      <<: *log-env
       AF_DATABASE_URL: postgresql://agent_ro:${AF_DB_PASSWORD_AGENT_RO}@postgres:5432/actionflow
-      AF_ANTHROPIC_API_KEY: ${AF_ANTHROPIC_API_KEY:-}
       AF_AGENT_SERVICE_TOKEN_HASH: ${AF_AGENT_SERVICE_TOKEN_HASH:-}
+      AF_LLM_PROVIDER: ${AF_LLM_PROVIDER:-}
+      AF_LLM_MODEL: ${AF_LLM_MODEL:-}
+      AF_LLM_API_KEY: ${AF_LLM_API_KEY:-}
+      AF_LLM_BASE_URL: ${AF_LLM_BASE_URL:-}
+      AF_LLM_EFFORT: ${AF_LLM_EFFORT-medium}
+      AF_ANTHROPIC_API_KEY: ${AF_ANTHROPIC_API_KEY:-}
+    networks: [internal, egress]  # the only service that may call the outside world: the model provider
+    healthcheck:
+      <<: *http-health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=4)"]
     depends_on: {migrate: {condition: service_completed_successfully}}
 
   caddy:
-    image: caddy:2
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
-    ports: ["80:80", "443:443"]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    # local by default; an address without IPv6 on purpose: Docker Desktop accepts [::1] and then never answers
+    ports: ["${AF_BIND:-127.0.0.1}:${AF_HTTP_PORT:-80}:80", "${AF_BIND:-127.0.0.1}:${AF_HTTPS_PORT:-443}:443"]
     volumes: [./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data]
     environment:
-      AF_S3_BUCKET: actionflow
-    depends_on: [api, minio-init]
+      AF_SITE_ADDRESS: ${AF_SITE_ADDRESS:-:80}
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      retries: 4
+    depends_on: {api: {condition: service_healthy}, minio: {condition: service_healthy}}
     networks: [internal, default]
 
 networks:
   internal: {internal: true}
+  egress: {}
 
 volumes: {pgdata: {}, miniodata: {}, caddy_data: {}}

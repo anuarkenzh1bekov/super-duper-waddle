@@ -85,7 +85,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        setup_logging()
+        setup_logging(s.log_level, s.log_format)
         app.state.db = db or Database(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max)
         try:
             if own_db:

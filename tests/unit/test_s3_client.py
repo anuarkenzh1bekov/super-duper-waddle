@@ -1,4 +1,5 @@
 import pytest
+from botocore.exceptions import ClientError
 
 from af_common.s3 import S3Client, StorageError
 from af_common.settings import Settings
@@ -41,3 +42,30 @@ def test_run_overrides_reject_bad_values(bad):
 def test_run_overrides_keep_only_what_was_set():
     v = {"chunk_ms": 60_000, "mock": {"fail": {"stage": "proxy", "times": 2}}}
     assert RunOverrides.model_validate(v).model_dump(exclude_unset=True) == v
+
+
+def test_a_service_checks_the_bucket_and_creates_it_only_if_it_is_missing(monkeypatch):
+    """In production the bucket is made by minio-init; the services have no right to create or configure it."""
+    c = S3Client(S)
+    calls = []
+
+    def head(**kw):
+        calls.append("head")
+        if status:
+            raise ClientError({"Error": {"Code": str(status)}, "ResponseMetadata": {"HTTPStatusCode": status}}, "HeadBucket")
+
+    monkeypatch.setattr(c._c, "head_bucket", head)
+    monkeypatch.setattr(c._c, "create_bucket", lambda **kw: calls.append("create"))
+    monkeypatch.setattr(c._c, "put_bucket_lifecycle_configuration", lambda **kw: calls.append("rule"))
+    status = 0
+    c.ensure_bucket()
+    assert calls == ["head"]
+    calls.clear()
+    status = 404
+    c.ensure_bucket()
+    assert calls == ["head", "create", "rule"]
+    calls.clear()
+    status = 403
+    with pytest.raises(StorageError, match="AF_S3_ACCESS_KEY"):
+        c.ensure_bucket()
+    assert calls == ["head"]

@@ -72,7 +72,7 @@ def create_upload(match_id: uuid.UUID, body: UploadIn, request: Request, p: Prin
             try:
                 s3.abort_multipart(key, uid)
             except Exception:  # noqa: BLE001 - best effort; the bucket lifecycle rule is the safety net
-                log.warning("parts of a failed upload were left; the bucket rule removes them later", exc_info=True)
+                log.warning("parts of a failed upload were left; the storage removes them later", exc_info=True)
         raise
     return JSONResponse(resp, status_code=status)
 
@@ -241,5 +241,5 @@ def abort_upload(upload_id: uuid.UUID, request: Request, p: Principal = Depends(
     try:
         request.app.state.s3.abort_multipart(u["s3_key"], u["s3_upload_id"])
     except (BotoCoreError, ClientError):
-        log.warning("parts of a canceled upload were left; the bucket rule removes them later", exc_info=True)
+        log.warning("parts of a canceled upload were left; the storage removes them later", exc_info=True)
     return {"status": "aborted"}

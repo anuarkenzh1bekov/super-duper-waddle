@@ -1,0 +1,10 @@
+# only what the image needs
+*
+!pyproject.toml
+!constraints.txt
+!packages
+!services
+!infra/migrations
+!evaluation
+**/__pycache__
+**/*.egg-info

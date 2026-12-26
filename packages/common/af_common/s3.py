@@ -50,11 +50,16 @@ class S3Client:
 
     # --- bucket ---
     def ensure_bucket(self) -> None:
+        """Check the bucket at start. It is created only if it is missing (development, tests): in production the
+        services have no right to create or configure it, that is done by minio-init."""
         try:
             self._c.head_bucket(Bucket=self.bucket)
-        except ClientError:
+        except ClientError as e:
+            if e.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                raise StorageError(f"no access to the bucket {self.bucket!r}: check AF_S3_ACCESS_KEY, AF_S3_SECRET_KEY"
+                                   " and the policies made by minio-init") from e
             self._c.create_bucket(Bucket=self.bucket)
-        self._abort_stale_multiparts()
+            self._abort_stale_multiparts()
 
     def _abort_stale_multiparts(self, days: int = 3) -> None:
         """Safety net: incomplete multipart uploads (abandoned or orphaned) are removed by the store itself."""
