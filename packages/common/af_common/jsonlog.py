@@ -265,7 +265,8 @@ def setup_logging(level: str | None = None, fmt: str | None = None) -> None:
         lg.handlers[:], lg.propagate = [], True
     # the api writes its own access line (with the reason of a failure and without tokens in the path)
     logging.getLogger("uvicorn.access").disabled = True
-    for noisy in ("botocore", "boto3", "urllib3", "httpx", "httpx2", "httpcore", "s3transfer"):
+    for noisy in ("botocore", "boto3", "urllib3", "httpx", "httpx2", "httpcore", "s3transfer",
+                  "celery.worker.strategy", "celery.app.trace"):  # the runner logs start and end of a stage itself
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.captureWarnings(True)
     threading.excepthook = _thread_crash

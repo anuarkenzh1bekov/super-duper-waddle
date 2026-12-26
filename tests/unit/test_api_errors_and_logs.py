@@ -10,12 +10,14 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from af_api.agent_client import HttpAgentClient
+from af_api.agent_client import AgentBusy, HttpAgentClient
 from af_api.app import create_app
+from af_api.errors import STATUS, problem
 from af_api.ratelimit import client_ip
 from af_common.jsonlog import JsonFormatter, log_context
 from af_common.settings import Settings
 from af_common.tokens import hash_token
+from af_contracts.errors import ErrorCode
 
 ADMIN = "admin-token-for-tests"
 AUTH = {"authorization": f"Bearer {ADMIN}"}
@@ -179,3 +181,11 @@ def test_the_request_id_is_passed_on_to_the_agent(monkeypatch):
     with log_context(request_id="req-7"):
         assert HttpAgentClient(Settings()).ask(uuid.uuid4(), "q") == "h"
     assert seen["x-request-id"] == "req-7"
+
+
+def test_a_busy_agent_is_told_apart_from_a_missing_one(monkeypatch):
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: httpx.Response(429, request=httpx.Request("POST", url)))
+    with pytest.raises(AgentBusy):
+        HttpAgentClient(Settings()).ask(uuid.uuid4(), "q")
+    r = problem(ErrorCode.AGENT_BUSY, STATUS[ErrorCode.AGENT_BUSY])
+    assert r.status_code == 503 and int(r.headers["retry-after"]) > 0

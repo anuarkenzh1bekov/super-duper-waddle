@@ -96,6 +96,8 @@ tells whether a model is configured. A failed question keeps its reason in `erro
 `bad_key`, `unknown_model`, `rate_limited`, `timeout`, `unreachable`, `cut_off` (raise `AF_LLM_MAX_TOKENS`), `refused`,
 `deadline`. The log of the agent has the explanation of the provider; find it by `hypothesis_id`.
 
+The answer `agent_busy` (503) means that `AF_AGENT_MAX_QUESTIONS` questions (4 by default) are being answered already.
+
 ## Lock the login
 
 * To lock the admin login completely, set `AF_ADMIN_TOKEN_HASH` to an empty value and restart `api`.

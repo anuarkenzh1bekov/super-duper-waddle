@@ -1,4 +1,7 @@
+import functools
 import logging
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -75,6 +78,7 @@ def test_hypothesis_is_stored_answered_in_background_and_failures_never_stay_run
     h = {"x-service-token": TOKEN}
     r = TestClient(app).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "Do we concede?"}, headers=h)
     assert r.status_code == 202
+    app.state.questions.shutdown(wait=True)
     row = store.rows[r.json()["hypothesis_id"]]
     assert row["status"] == "done" and row["answer"]["verdict"] == "confirmed"
 
@@ -85,6 +89,7 @@ def test_hypothesis_is_stored_answered_in_background_and_failures_never_stay_run
     store2 = MemoryStore()
     app2 = server.create_app(SETTINGS, lambda mid: make(), Boom(), store2)
     r = TestClient(app2).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "q"}, headers=h)
+    app2.state.questions.shutdown(wait=True)
     assert store2.rows[r.json()["hypothesis_id"]]["status"] == "failed"
     # without a store the endpoint is not available, and the token is still required
     assert TestClient(server.create_app(SETTINGS, lambda m: make(), FakeLLM())).post(
@@ -101,6 +106,7 @@ def test_failed_answer_is_logged_with_the_cause_and_without_the_question(caplog)
     app = server.create_app(SETTINGS, lambda mid: make(), Boom(), store)
     r = TestClient(app).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "a private question"},
                              headers={"x-service-token": TOKEN, "x-request-id": "req-1"})
+    app.state.questions.shutdown(wait=True)
     assert store.rows[r.json()["hypothesis_id"]]["error"] == {"code": "internal_error"}
     rec = next(x for x in caplog.records if x.levelno == logging.ERROR)
     assert rec.exc_info[0] is ValueError and rec._af_ctx["request_id"] == "req-1"
@@ -117,6 +123,7 @@ def test_storing_failure_is_logged_and_does_not_escape(caplog):
     app = server.create_app(SETTINGS, lambda mid: make(), FakeLLM(plan_json(), "Done."), Broken())
     r = TestClient(app).post("/internal/v1/hypotheses", json={"match_id": MID, "question": "q"},
                              headers={"x-service-token": TOKEN})
+    app.state.questions.shutdown(wait=True)
     assert r.status_code == 202 and "database is away" in caplog.text
 
 
@@ -126,3 +133,38 @@ def test_without_a_model_the_service_runs_and_refuses_questions():
     assert c.get("/healthz").json() == {"status": "ok", "llm": "unavailable: no key"}
     r = c.post("/internal/v1/hypotheses", json={"match_id": MID, "question": "q"}, headers={"x-service-token": TOKEN})
     assert r.status_code == 503 and store.rows == {}
+
+
+def test_questions_over_the_limit_are_refused_at_once_and_places_are_given_back():
+    gate, store = threading.Event(), MemoryStore()
+
+    class Slow(FakeLLM):
+        def complete(self, s, u):
+            gate.wait(20)
+            return super().complete(s, u)
+
+    settings = SETTINGS.model_copy(update={"agent_max_questions": 2})
+    app = server.create_app(settings, lambda mid: make(), Slow(*[plan_json(), plan_json(), "Done.", "Done."]), store)
+    ask = functools.partial(TestClient(app).post, "/internal/v1/hypotheses",
+                            json={"match_id": MID, "question": "q"}, headers={"x-service-token": TOKEN})
+    try:
+        assert [ask().status_code for _ in range(3)] == [202, 202, 429]
+        assert len(store.rows) == 2  # the refused question left no row behind
+    finally:
+        gate.set()
+    end = time.monotonic() + 10
+    while any(r["status"] == "running" for r in store.rows.values()) and time.monotonic() < end:
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert ask().status_code == 202
+
+    class NoDb(MemoryStore):
+        def create(self, *a, **kw):
+            raise RuntimeError("the database is away")
+
+    app = server.create_app(settings, lambda mid: make(), FakeLLM(), NoDb())
+    c = TestClient(app, raise_server_exceptions=False)
+    body = {"match_id": MID, "question": "q"}
+    codes = [c.post("/internal/v1/hypotheses", json=body, headers={"x-service-token": TOKEN}).status_code
+             for _ in range(4)]
+    assert codes == [500] * 4  # a question that was not stored does not keep its place

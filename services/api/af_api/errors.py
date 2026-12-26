@@ -29,7 +29,8 @@ STATUS = {
     ErrorCode.RATE_LIMITED: 429, ErrorCode.CONFLICT: 409, ErrorCode.IDEMPOTENCY_MISMATCH: 422,
     ErrorCode.MATCH_NOT_READY: 409, ErrorCode.UPLOAD_TOO_LARGE: 413, ErrorCode.UPLOAD_STATE: 409,
     ErrorCode.RUN_NOT_ACTIVATABLE: 409, ErrorCode.NO_INPUT_EXPECTED: 409, ErrorCode.LINK_INVALID: 404,
-    ErrorCode.AGENT_UNAVAILABLE: 503, ErrorCode.SERVICE_UNAVAILABLE: 503, ErrorCode.INTERNAL: 500,
+    ErrorCode.AGENT_UNAVAILABLE: 503, ErrorCode.AGENT_BUSY: 503,
+    ErrorCode.SERVICE_UNAVAILABLE: 503, ErrorCode.INTERNAL: 500,
 }
 RETRY_SECONDS = 5
 
@@ -49,7 +50,7 @@ def problem(code: ErrorCode, status: int, params: dict[str, Any] | None = None) 
         status_code=status, media_type="application/problem+json")
     if code == ErrorCode.RATE_LIMITED and params and "retry_after_seconds" in params:
         resp.headers["Retry-After"] = str(params["retry_after_seconds"])
-    elif code == ErrorCode.SERVICE_UNAVAILABLE:
+    elif code in (ErrorCode.SERVICE_UNAVAILABLE, ErrorCode.AGENT_BUSY):
         resp.headers["Retry-After"] = str(RETRY_SECONDS)
     return resp
 

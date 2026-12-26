@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from af_agent.llm import LLMProvider, Unavailable
@@ -37,6 +39,10 @@ def create_app(settings: Settings, backend_factory: Callable[[str], DataBackend]
     app = FastAPI(title="ActionFlow agent (internal)", docs_url=None, openapi_url=None, redoc_url=None,
                   lifespan=lifespan)
     agent = Agent(llm, deadline_s=settings.agent_deadline_seconds)
+    # A question takes up to two minutes of waiting for the model. Questions have threads of their own, so that they
+    # cannot take all threads of the web server, and those over the limit are refused instead of piling up.
+    slots = threading.BoundedSemaphore(settings.agent_max_questions)
+    app.state.questions = pool = ThreadPoolExecutor(settings.agent_max_questions, thread_name_prefix="question")
 
     def service_auth(x_service_token: str = Header(default="")) -> None:
         if not verify_token(x_service_token, settings.agent_service_token_hash):
@@ -82,13 +88,22 @@ def create_app(settings: Settings, backend_factory: Callable[[str], DataBackend]
                            "llm_calls": a.llm_calls, "warnings": a.warnings})
 
     @app.post("/internal/v1/hypotheses", status_code=202, dependencies=[Depends(service_auth)])
-    def create_hypothesis(body: AskIn, background: BackgroundTasks, x_request_id: str = Header(default="")):
+    def create_hypothesis(body: AskIn, x_request_id: str = Header(default="")):
         """Store the question, answer it in the background, return the id right away."""
         if store is None:
             raise HTTPException(status_code=501)
         backend = backend_of(body.match_id)
-        hid = store.create(str(body.match_id), body.question, getattr(backend, "active_run_id", None))
-        background.add_task(_run, hid, str(body.match_id), x_request_id[:100], body.question, backend)
+        if not slots.acquire(blocking=False):
+            log.warning("a question was refused: %d are being answered already (AF_AGENT_MAX_QUESTIONS)",
+                        settings.agent_max_questions)
+            raise HTTPException(status_code=429)
+        try:
+            hid = store.create(str(body.match_id), body.question, getattr(backend, "active_run_id", None))
+            job = pool.submit(_run, hid, str(body.match_id), x_request_id[:100], body.question, backend)
+        except BaseException:
+            slots.release()
+            raise
+        job.add_done_callback(lambda _: slots.release())
         return {"hypothesis_id": hid}
 
     return app

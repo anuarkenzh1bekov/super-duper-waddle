@@ -190,6 +190,7 @@ services:
       AF_LLM_API_KEY: ${AF_LLM_API_KEY:-}
       AF_LLM_BASE_URL: ${AF_LLM_BASE_URL:-}
       AF_LLM_EFFORT: ${AF_LLM_EFFORT-medium}
+      AF_AGENT_MAX_QUESTIONS: ${AF_AGENT_MAX_QUESTIONS:-4}
       AF_ANTHROPIC_API_KEY: ${AF_ANTHROPIC_API_KEY:-}
     networks: [internal, egress]  # the only service that may call the outside world: the model provider
     healthcheck:

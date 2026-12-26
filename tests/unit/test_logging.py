@@ -140,3 +140,10 @@ def test_text_access_line_does_not_repeat_itself():
         "method": "GET", "path": "/v1/x", "status": 200, "ms": 3, "client": ""})
     line = TextFormatter().format(rec)
     assert line.count("/v1/x") == 1 and "ms=3" in line and "client" not in line and "status" not in line
+
+
+def test_celery_does_not_repeat_the_lines_of_the_runner():
+    setup_logging("INFO")
+    for name in ("celery.worker.strategy", "celery.app.trace"):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO)
+        assert logging.getLogger(name).isEnabledFor(logging.ERROR)

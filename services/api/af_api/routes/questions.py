@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from af_api import schemas
-from af_api.agent_client import AgentUnavailable
+from af_api.agent_client import AgentBusy, AgentUnavailable
 from af_api.errors import ApiError
 from af_api.ratelimit import question_limit
 from af_api.routes.matches import get_match_or_404
@@ -33,7 +33,7 @@ def ask(match_id: uuid.UUID, body: QuestionIn, request: Request, p: Principal = 
     try:
         hid = request.app.state.agent.ask(match_id, body.text)
     except AgentUnavailable as e:
-        raise ApiError(ErrorCode.AGENT_UNAVAILABLE) from e
+        raise ApiError(ErrorCode.AGENT_BUSY if isinstance(e, AgentBusy) else ErrorCode.AGENT_UNAVAILABLE) from e
     return {"hypothesis_id": hid}
 
 

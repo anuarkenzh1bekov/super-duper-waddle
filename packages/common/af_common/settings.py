@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     llm_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "medium"
     anthropic_api_key: SecretStr = SecretStr("")  # older name of llm_api_key for the anthropic provider
     agent_deadline_seconds: float = 120.0  # no new model call is started after this; the answer falls back to a template
+    agent_max_questions: int = Field(default=4, ge=1, le=64)  # answered at the same time; more are refused as agent_busy
     agent_service_token_hash: str = ""  # sha256 hex of the token the api sends to the agent
     agent_service_token: SecretStr = SecretStr("")  # the token itself, used by the api when calling the agent
     agent_url: str = "http://agent:8100"
