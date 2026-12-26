@@ -6,6 +6,7 @@ import time
 
 import psycopg
 import pytest
+from botocore.exceptions import EndpointConnectionError
 
 from af_pipeline import scheduler
 from af_pipeline.outbox import process_outbox
@@ -431,3 +432,24 @@ def test_large_files_go_through_the_disk(pg, make):
     assert eng.runner.run_stage(stage_run_id(eng, rid, "proxy")) == "succeeded"
     assert eng.store.get(f"runs/{rid}/proxy/a1/proxy.mp4") == seen["data"]
     assert not seen["dir"].exists()
+
+
+def test_a_storage_outage_does_not_flood_the_log(pg, make, caplog):
+    eng = make()
+    mid = seed_match(pg)
+    assert drive(eng, new_run(eng, mid)) == "succeeded"
+    rid = new_run(eng, mid)  # its first stages are cache hits, so the dispatcher reads the storage
+
+    def away(key):
+        raise EndpointConnectionError(endpoint_url="http://minio:9000")
+
+    exists, eng.disp.store.exists = eng.disp.store.exists, away
+    caplog.clear()
+    for _ in range(20):
+        eng.disp.tick()
+    lines = [r for r in caplog.records if "not advanced" in r.getMessage()]
+    assert 1 <= len(lines) <= 6 and all(r.exc_info for r in lines)  # 1st, 2nd, 4th, 8th, 16th time
+    assert "16" in lines[-1].getMessage()
+    eng.disp.store.exists = exists
+    assert drive(eng, rid) == "succeeded"
+    assert any("advanced again" in r.getMessage() for r in caplog.records)

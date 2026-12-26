@@ -69,3 +69,27 @@ def test_a_service_checks_the_bucket_and_creates_it_only_if_it_is_missing(monkey
     with pytest.raises(StorageError, match="AF_S3_ACCESS_KEY"):
         c.ensure_bucket()
     assert calls == ["head"]
+
+
+def test_files_are_stored_with_their_type(monkeypatch):
+    """The site sends nosniff, so a browser believes the type that was stored."""
+    c, sent = S3Client(S), {}
+    monkeypatch.setattr(c._c, "put_object", lambda **kw: sent.update({kw["Key"]: kw["ContentType"]}))
+    monkeypatch.setattr(c._c, "upload_file", lambda path, bucket, key, ExtraArgs: sent.update({key: ExtraArgs["ContentType"]}))
+    for key in ("a/proxy.mp4", "a/index.json", "a/_SUCCESS"):
+        c.put_bytes(key, b"x")
+    c.put_file("b/clip.MP4", "path")
+    c.put_bytes("a/odd.json", b"x", "text/plain")
+    assert sent == {"a/proxy.mp4": "video/mp4", "a/index.json": "application/json", "b/clip.MP4": "video/mp4",
+                    "a/_SUCCESS": "application/octet-stream", "a/odd.json": "text/plain"}
+
+
+def test_a_hanging_storage_does_not_hold_the_caller_for_minutes(monkeypatch):
+    c = S3Client(S)
+    cfg = c._c.meta.config
+    assert cfg.connect_timeout <= 5 and cfg.read_timeout * cfg.retries["total_max_attempts"] <= 90
+    # joining the parts of a large video is the one call that may take minutes
+    seen = []
+    monkeypatch.setattr(c._slow, "complete_multipart_upload", lambda **kw: seen.append(kw["Key"]))
+    c.complete_multipart("k", "u", [{"part_number": 1, "etag": "e"}])
+    assert seen == ["k"] and c._slow.meta.config.read_timeout >= 300

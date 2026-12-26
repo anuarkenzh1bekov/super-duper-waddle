@@ -4,6 +4,7 @@ everything else (artifacts, clips) is read and written by the services."""
 from __future__ import annotations
 
 import logging
+from pathlib import PurePosixPath
 from typing import Any
 
 import boto3
@@ -16,6 +17,12 @@ from botocore.exceptions import ClientError
 from af_common.settings import Settings
 
 log = logging.getLogger("af.s3")
+# the site sends "nosniff", so the stored type is what the browser believes
+CONTENT_TYPES = {".mp4": "video/mp4", ".json": "application/json", ".jpg": "image/jpeg", ".png": "image/png"}
+
+
+def content_type_of(key: str) -> str:
+    return CONTENT_TYPES.get(PurePosixPath(key).suffix.lower(), "application/octet-stream")
 
 
 class StorageError(Exception):
@@ -28,7 +35,8 @@ class S3Client:
         cfg = Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
-            retries={"max_attempts": 5, "mode": "standard"},
+            # a storage that hangs must not hold the scheduler (and the watchdog in it) for minutes
+            connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 3, "mode": "standard"},
         )
         common: dict[str, Any] = dict(
             region_name=settings.s3_region,
@@ -37,6 +45,9 @@ class S3Client:
             config=cfg,
         )
         self._c = boto3.client("s3", endpoint_url=settings.s3_endpoint_url, **common)
+        # joining the parts of a large video can take minutes before the first byte of the answer
+        self._slow = boto3.client("s3", endpoint_url=settings.s3_endpoint_url,
+                                  **{**common, "config": cfg.merge(Config(read_timeout=600))})
         # presigned URLs must point at an address the client can reach
         self._presign = boto3.client(
             "s3",
@@ -103,7 +114,7 @@ class S3Client:
             marker = resp["NextPartNumberMarker"]
 
     def complete_multipart(self, key: str, upload_id: str, parts: list[dict[str, Any]]) -> None:
-        self._c.complete_multipart_upload(
+        self._slow.complete_multipart_upload(
             Bucket=self.bucket,
             Key=key,
             UploadId=upload_id,
@@ -132,12 +143,12 @@ class S3Client:
             raise
         return {"size": r["ContentLength"], "etag": r["ETag"]}
 
-    def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
-        self._c.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
+    def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> None:
+        self._c.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type or content_type_of(key))
 
-    def put_file(self, key: str, path: str, content_type: str = "application/octet-stream") -> None:
+    def put_file(self, key: str, path: str, content_type: str | None = None) -> None:
         """Upload a file from disk in parts, without reading it into memory."""
-        self._c.upload_file(path, self.bucket, key, ExtraArgs={"ContentType": content_type})
+        self._c.upload_file(path, self.bucket, key, ExtraArgs={"ContentType": content_type or content_type_of(key)})
 
     def get_file(self, key: str, path: str) -> None:
         self._c.download_file(self.bucket, key, path)

@@ -58,6 +58,7 @@ class Dispatcher:
                  impls: dict[str, StageImpl], enqueue: Enqueue) -> None:
         self.db, self.store, self.settings, self.impls, self.enqueue = db, store, settings, impls, enqueue
         self._errors: dict[Any, int] = {}  # run id -> consecutive errors that are its own fault
+        self._outages: dict[Any, int] = {}  # run id -> consecutive passes that the infrastructure did not allow
 
     def tick(self) -> int:
         """One pass over active runs; returns the number of stages sent to the queue."""
@@ -70,18 +71,23 @@ class Dispatcher:
                 try:
                     queued += self._advance(rid)
                     self._errors.pop(rid, None)
+                    if n := self._outages.pop(rid, 0):
+                        log.info("the run is advanced again", extra={"failed_passes": n})
                 except BrokerDown:
                     break  # already logged; the other runs would fail in the same way
                 except Exception as e:  # noqa: BLE001 - the other runs must go on
                     self._run_error(rid, e)
-        for rid in set(self._errors) - set(run_ids):
-            del self._errors[rid]
+        for counts in (self._errors, self._outages):
+            for rid in set(counts) - set(run_ids):
+                del counts[rid]
         return queued
 
     # ------------------------------------------------------------------ errors
     def _run_error(self, run_id: Any, e: Exception) -> None:
         if isinstance(e, INFRASTRUCTURE):
-            log.warning("the run was not advanced this time, the next pass tries again", exc_info=True)
+            n = self._outages[run_id] = self._outages.get(run_id, 0) + 1
+            if n & (n - 1) == 0:  # the 1st, 2nd, 4th, 8th... time: an outage is visible but does not flood the log
+                log.warning("the run was not advanced (%d passes in a row), the next pass tries again", n, exc_info=True)
             return
         n = self._errors[run_id] = self._errors.get(run_id, 0) + 1
         if n < MAX_RUN_ERRORS:
