@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
+import tempfile
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -25,6 +28,10 @@ class PermanentStageError(Exception):
     """Error that a retry cannot fix (broken input data, etc.): the stage fails immediately."""
 
 
+class StageTimeout(Exception):
+    """The attempt ran longer than AF_STAGE_TIMEOUT_SECONDS. Counts as a failure and is retried."""
+
+
 class Fenced(Exception):
     """Attempt is stale (the watchdog took the stage or the run was cancelled): the result is discarded."""
 
@@ -38,7 +45,8 @@ class StageInput:
 
 @dataclass
 class StageResult:
-    files: dict[str, bytes] = field(default_factory=dict)
+    # small files as bytes; large ones as a path inside ctx.workdir (uploaded in parts, never read into memory whole)
+    files: dict[str, bytes | Path] = field(default_factory=dict)
     gate: Gate = Gate.OK
     quality: dict[str, Any] = field(default_factory=dict)
     warnings: list[dict[str, Any]] = field(default_factory=list)
@@ -61,6 +69,8 @@ class StageContext:
         stage_run_id: str,
         deps: dict[str, StageInput],
         cancel: threading.Event,
+        timed_out: threading.Event | None = None,
+        cache_key: str | None = None,
         progress_cb: Callable[[float], None] | None = None,
     ) -> None:
         self.db = db
@@ -75,6 +85,9 @@ class StageContext:
         self.stage_run_id = stage_run_id
         self.deps = deps
         self._cancel = cancel
+        self._timed_out = timed_out or threading.Event()
+        self._cache_key = cache_key
+        self._workdir: Path | None = None
         self._progress_cb = progress_cb
         self._upstream_cache: dict[str, StageInput] = dict(deps)
 
@@ -92,12 +105,44 @@ class StageContext:
         return self.match["sport"]
 
     def check_cancelled(self) -> None:
+        """Long stages call this in their loops: it is the only way to stop them early."""
+        if self._timed_out.is_set():
+            raise StageTimeout(f"the stage ran longer than {self.settings.stage_timeout_seconds:g} s")
         if self._cancel.is_set():
             raise Fenced("stage attempt is no longer current")
 
     def progress(self, fraction: float) -> None:
         if self._progress_cb:
             self._progress_cb(max(0.0, min(1.0, fraction)))
+
+    # --- local files and checkpoints ---
+    @property
+    def workdir(self) -> Path:
+        """Temporary directory of this attempt; removed when the attempt ends."""
+        if self._workdir is None:
+            self._workdir = Path(tempfile.mkdtemp(prefix=f"af-{self.stage}-"))
+        return self._workdir
+
+    def cleanup(self) -> None:
+        if self._workdir is not None:
+            shutil.rmtree(self._workdir, ignore_errors=True)
+            self._workdir = None
+
+    @property
+    def checkpoint_prefix(self) -> str:
+        return f"runs/{self.run_id}/{self.stage}/work/{(self._cache_key or 'none')[:16]}/"
+
+    def checkpoint(self, name: str, compute: Callable[[], bytes]) -> bytes:
+        """Return the saved part of a long stage or compute and save it, so a retry continues instead of starting over.
+
+        The prefix contains the cache key (stage version, config, inputs): parts of other inputs are never reused."""
+        self.check_cancelled()
+        key = self.checkpoint_prefix + name
+        if self.attempt > 1 and self.store.exists(key):
+            return self.store.get(key)
+        data = compute()
+        self.store.put(key, data)
+        return data
 
     # --- reading artifacts of upstream stages ---
     def upstream(self, stage: str) -> StageInput:
@@ -117,6 +162,12 @@ class StageContext:
 
     def read_bytes(self, stage: str, name: str) -> bytes:
         return self.store.get(self.upstream(stage).prefix + name)
+
+    def fetch(self, stage: str, name: str) -> Path:
+        """Download a large upstream file into the working directory."""
+        path = self.workdir / f"{stage}-{Path(name).name}"
+        self.store.get_file(self.upstream(stage).prefix + name, path)
+        return path
 
     def read_json(self, stage: str, name: str) -> Any:
         return json.loads(self.read_bytes(stage, name))
@@ -152,7 +203,8 @@ class StageImpl(ABC):
         self, run: Mapping[str, Any], match: Mapping[str, Any], files: Mapping[str, bytes]
     ) -> DbOps | None:
         """DB rows derived *only* from artifact files (so they can be replayed on a cache hit
-        without recalculation)."""
+        without recalculation). ``files`` reads a file when it is asked for: read here, not inside the returned
+        function, which runs in the transaction that holds the run row."""
         return None
 
     # --- test helper: simulated failure ---

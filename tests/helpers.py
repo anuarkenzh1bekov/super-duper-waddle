@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from af_common.db import Database
 from af_common.hashing import stable_hash
@@ -27,12 +27,25 @@ class Engine:
     disp: Dispatcher
     runner: StageRunner
     queued: list
+    agent_dbs: list = field(default_factory=list)
+
+    def db_agent(self) -> Database:
+        """Pool of the agent_ro role for the same database."""
+        if not self.agent_dbs:
+            self.agent_dbs.append(Database(self.settings.database_url.replace("pipeline_rw", "agent_ro"),
+                                           min_size=1, max_size=2))
+            self.agent_dbs[0].open()
+        return self.agent_dbs[0]
+
+    def close(self) -> None:
+        for d in (*self.agent_dbs, self.db):
+            d.close()
 
 
 def make_engine(pg, tmp_path, **overrides) -> Engine:
     s = Settings(database_url=pg("pipeline_rw"), artifact_root=str(tmp_path / "artifacts"),
-                 heartbeat_interval_seconds=0.2, heartbeat_timeout_seconds=1.0,
-                 queued_timeout_seconds=1.0, mock_stages=True, **overrides)
+                 **({"heartbeat_interval_seconds": 0.2, "heartbeat_timeout_seconds": 1.0, "queued_timeout_seconds": 1.0,
+                     "mock_stages": True, "stage_retry_base_seconds": 0} | overrides))
     db = Database(s.database_url, min_size=1, max_size=6)
     db.open()
     with db.tx() as conn:
@@ -44,7 +57,7 @@ def make_engine(pg, tmp_path, **overrides) -> Engine:
     return Engine(db, store, s, disp, StageRunner(db, store, s, impls, worker_id="test"), queued)
 
 
-def seed_match(pg, *, sport: str = "football", ready_video: bool = True) -> uuid.UUID:
+def seed_match(pg, *, sport: str = "football", ready_video: bool = True, consent: bool = True) -> uuid.UUID:
     """Match with a ready video, created via the api_rw role (as the API does)."""
     import psycopg
 
@@ -54,6 +67,9 @@ def seed_match(pg, *, sport: str = "football", ready_video: bool = True) -> uuid
                   " values (%s,%s,%s,10500,6800)", [mid, sport, "test match"])
         c.execute("insert into core.match_team (match_id, side, name, is_ours) values (%s,'A','Home',true),"
                   " (%s,'B','Away',false)", [mid, mid])
+        if consent:
+            c.execute("insert into core.consent_record (match_id, terms_version, scope, accepted_by)"
+                      " values (%s,'v1','{filming,processing}','Coach')", [mid])
         if ready_video:
             aid = new_id()
             c.execute("insert into core.video_asset (id, match_id, s3_key, size_bytes, sha256, status, duration_ms)"

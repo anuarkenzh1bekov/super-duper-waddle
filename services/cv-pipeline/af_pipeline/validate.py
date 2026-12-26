@@ -3,26 +3,42 @@
 The uploaded file is untrusted: ffprobe runs without a shell, with an allowlist of protocols
 (only https/http to a presigned URL) and a timeout. After a successful check, a match with no runs
 gets its first run created automatically.
+
+Only the file itself can cause a rejection. When the storage or ffprobe is not available the file stays in
+``validating`` and the scheduler sends the task again.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+import psycopg
+from botocore.exceptions import BotoCoreError, ClientError
 from psycopg.types.json import Jsonb
 
 from af_common.db import Database
-from af_common.runs import create_run
+from af_common.jsonlog import log_context
+from af_common.runs import create_run, gate_error_code
 from af_common.s3 import S3Client
 from af_common.settings import Settings
 from af_contracts import RejectCode, WarningCode
 from af_sports import plugin_version
 
 log = logging.getLogger("af.validate")
+
+
+MAX_TIMEOUTS = 3
+_NETWORK = re.compile(r"HTTP error|Server returned|Connection (?:refused|reset|timed out)|Failed to resolve|"
+                      r"Network is unreachable|Input/output error", re.IGNORECASE)
+
+
+class ProbeUnavailable(Exception):
+    """The check could not be done (storage or ffprobe is not available); says nothing about the file."""
 
 
 class Prober(Protocol):
@@ -50,12 +66,25 @@ class FfprobeProber:
         self.s3, self.timeout = s3, timeout
 
     def probe(self, asset: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if self.s3.head(asset["s3_key"]) is None:
+                raise ValueError("the uploaded object is missing in the storage")
+        except (BotoCoreError, ClientError) as e:
+            raise ProbeUnavailable("the storage does not answer") from e
         url = self.s3.presign_get(asset["s3_key"], ttl=600)
-        out = subprocess.run(  # noqa: S603 - arguments passed as a list, no shell
-            ["ffprobe", "-v", "error", "-protocol_whitelist", "https,http,tcp,tls,crypto",
-             "-print_format", "json", "-show_streams", "-show_format", url],
-            capture_output=True, timeout=self.timeout, check=True, text=True).stdout
-        data = json.loads(out)
+        try:
+            r = subprocess.run(  # noqa: S603 - arguments passed as a list, no shell
+                ["ffprobe", "-v", "error", "-protocol_whitelist", "https,http,tcp,tls,crypto",
+                 "-print_format", "json", "-show_streams", "-show_format", url],
+                capture_output=True, timeout=self.timeout, check=False, text=True, errors="replace")
+        except OSError as e:
+            raise ProbeUnavailable("ffprobe did not start; is ffmpeg installed in this image?") from e
+        if r.returncode != 0:
+            why = r.stderr.strip()[-500:]
+            if _NETWORK.search(why):
+                raise ProbeUnavailable(f"ffprobe could not download the file: {why}")
+            raise ValueError(f"ffprobe cannot read the file (exit code {r.returncode}): {why}")
+        data = json.loads(r.stdout)
         video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
         if video is None:
             return {"has_video": False}
@@ -100,32 +129,62 @@ def decide(probe: dict[str, Any], size_bytes: int, s: Settings) -> tuple[bool, s
 
 
 def validate_asset(db: Database, settings: Settings, prober: Prober, asset_id: str) -> str:
-    """Check the file, record the result, and start the first run if needed. Returns the status."""
+    """Check the file, record the result, and start the first run if needed.
+
+    Returns ready | rejected | retry | missing."""
     with db.tx() as conn:
         asset = conn.execute("select * from core.video_asset where id=%s", [asset_id]).fetchone()
     if asset is None:
+        log.info("validation skipped: the video was deleted", extra={"asset_id": str(asset_id)})
         return "missing"
     if asset["status"] != "validating":
         return asset["status"]  # task redelivered
+    with log_context(asset_id=asset_id, match_id=asset["match_id"]):
+        return _validate(db, settings, prober, asset)
 
+
+def _validate(db: Database, settings: Settings, prober: Prober, asset: dict[str, Any]) -> str:
     try:
         probe = prober.probe(asset)
         ok, reject, warnings = decide(probe, asset["size_bytes"], settings)
+    except ProbeUnavailable:
+        log.warning("the video was not checked, the check will be repeated", exc_info=True)
+        return "retry"
+    except subprocess.TimeoutExpired:
+        with db.tx() as conn:
+            n = conn.execute("select core.note_validation_attempt(%s) as n", [asset["id"]]).fetchone()["n"] or 0
+        if n < MAX_TIMEOUTS:
+            log.warning("the check of the video did not finish in time (%d of %d), it will be repeated", n, MAX_TIMEOUTS,
+                        exc_info=True)
+            return "retry"
+        log.warning("the video is rejected: the check never finishes in time", exc_info=True)
+        probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
     except Exception:  # noqa: BLE001 - an untrusted file can break anything
-        log.warning("probe failed", exc_info=True, extra={"asset_id": str(asset_id)})
+        log.warning("the video is rejected: it cannot be read", exc_info=True)
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
 
     with db.tx() as conn:
         match_id = conn.execute(
             "select core.finish_validation(%s, %s, %s, %s, %s) as m",
-            [asset_id, ok, Jsonb(probe), str(reject) if reject else None, Jsonb(warnings)]).fetchone()["m"]
+            [asset["id"], ok, Jsonb(probe), str(reject) if reject else None, Jsonb(warnings)]).fetchone()["m"]
         if ok and match_id is not None:
-            has_runs = conn.execute("select 1 from perception.run where match_id=%s limit 1", [match_id]).fetchone()
-            if not has_runs:
-                create_run(conn, match_id=match_id, plugin_version=plugin_version(),
-                           pipeline_version=settings.pipeline_version,
-                           max_active=settings.max_active_runs_per_match)
+            _start_first_run(conn, settings, match_id)
+    log.info("video checked: %s", "ready" if ok else f"rejected, {reject}", extra={"warnings": warnings})
     return "ready" if ok else "rejected"
+
+
+def _start_first_run(conn: psycopg.Connection, settings: Settings, match_id: Any) -> None:
+    if conn.execute("select 1 from perception.run where match_id=%s limit 1", [match_id]).fetchone():
+        return
+    try:
+        with conn.transaction():  # a refusal must not undo the result of the validation
+            create_run(conn, match_id=match_id, plugin_version=plugin_version(),
+                       pipeline_version=settings.pipeline_version, max_active=settings.max_active_runs_per_match)
+    except psycopg.Error as e:
+        code = gate_error_code(e)
+        if code is None:
+            raise
+        log.warning("the first run was not started automatically: %s", code)
 
 
 def stuck_validation_ids(db: Database, older_than_seconds: int = 300) -> list[str]:
@@ -134,12 +193,3 @@ def stuck_validation_ids(db: Database, older_than_seconds: int = 300) -> list[st
         return [str(r["id"]) for r in conn.execute(
             "select id from core.video_asset where status='validating'"
             " and uploaded_at < now() - make_interval(secs => %s)", [older_than_seconds])]
-
-
-def sweep_stuck_validations(db: Database, settings: Settings, prober: Prober, older_than_seconds: int = 300) -> int:
-    """Validate stuck files in the calling process. Blocking: never call it from the scheduler loop
-    (ffprobe can take a minute per file); the scheduler re-enqueues the task instead."""
-    ids = stuck_validation_ids(db, older_than_seconds)
-    for i in ids:
-        validate_asset(db, settings, prober, i)
-    return len(ids)

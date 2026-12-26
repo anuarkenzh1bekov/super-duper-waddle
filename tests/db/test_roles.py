@@ -101,7 +101,7 @@ def test_security_definer_functions_have_pinned_search_path_and_safe_owner(pg):
             "select p.oid::regprocedure::text, p.proconfig, r.rolsuper, r.rolcanlogin"
             " from pg_proc p join pg_namespace n on n.oid=p.pronamespace join pg_roles r on r.oid=p.proowner"
             " where p.prosecdef and n.nspname in ('core','perception')").fetchall()
-    assert len(rows) == 6
+    assert len(rows) == 9
     for sig, cfg, is_super, can_login in rows:
         assert cfg and any(x.startswith("search_path=") for x in cfg), sig
         assert not is_super and not can_login, sig

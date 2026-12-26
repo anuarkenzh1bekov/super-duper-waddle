@@ -6,7 +6,7 @@ Queues: ``cpu`` and ``gpu``; the GPU worker runs with ``-Q gpu -c 1`` (one GPU t
 
 from __future__ import annotations
 
-from celery import Celery
+from celery import Celery, signals
 
 from af_common.jsonlog import setup_logging
 from af_common.settings import get_settings
@@ -25,7 +25,19 @@ app.conf.update(
     task_serializer="json",
     accept_content=["json"],
     broker_connection_retry_on_startup=True,
+    # Last resort for a stage that ignores its own time limit (see StageContext.check_cancelled). The process is
+    # killed, the heartbeat stops and the watchdog returns the stage to work.
+    task_time_limit=int(settings.stage_timeout_seconds) + 60,
+    # a message of a long task is not handed to a second worker while the first one is still at it
+    broker_transport_options={"visibility_timeout": int(settings.stage_timeout_seconds) + 600},
+    worker_hijack_root_logger=False,
 )
+
+
+@signals.setup_logging.connect
+def _logging(**_: object) -> None:
+    """With a receiver here Celery does not install its own log format."""
+    setup_logging()
 
 _rt: Runtime | None = None
 
@@ -47,7 +59,7 @@ def run_stage(stage_run_id: str) -> str:
 @app.task(name=TASK_VALIDATE_VIDEO)
 def validate_video(asset_id: str) -> str:
     rt = runtime()
-    prober = MockProber() if rt.settings.mock_stages else FfprobeProber(rt.s3)
+    prober = MockProber() if rt.settings.video_probe == "mock" else FfprobeProber(rt.s3)
     return validate_asset(rt.db, rt.settings, prober, asset_id)
 
 

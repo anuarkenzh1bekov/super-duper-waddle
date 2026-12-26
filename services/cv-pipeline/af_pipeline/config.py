@@ -18,7 +18,7 @@ DEFAULTS: dict[str, Any] = {
     "analysis_fps": 10,
     "chunk_ms": 120_000,
     "mock": {
-        "duration_ms": 600_000,
+        "duration_ms": None,  # None = the length of the uploaded video
         "seed": None,  # None = derived from the match id (deterministic)
         "calibration": "auto",  # auto | needs_input
         "fail": None,  # {"stage": "teams", "times": 1}: simulated failure for tests

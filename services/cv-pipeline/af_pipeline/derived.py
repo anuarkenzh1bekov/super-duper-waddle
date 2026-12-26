@@ -1,0 +1,65 @@
+"""Keeps the metrics of the active run in step with the corrections of the coach."""
+
+from __future__ import annotations
+
+import logging
+
+from af_common.db import Database, set_scope
+from af_common.jsonlog import log_context
+from af_sports import event_metrics, get_sport
+
+log = logging.getLogger("af.metrics")
+MAX_EVIDENCE = 50
+
+
+def refresh_metrics(db: Database, limit: int = 20) -> int:
+    """Recompute event-based metrics of runs whose corrections changed. Returns how many runs were updated."""
+    with db.tx() as conn:
+        todo = [r["run_id"] for r in conn.execute(
+            "select f.run_id from perception.metrics_refresh f join perception.active_run a on a.run_id = f.run_id"
+            " where f.done_version < f.version order by f.run_id limit %s", [limit])]
+    done = 0
+    for run_id in todo:
+        with log_context(run_id=run_id):
+            try:
+                done += _refresh_one(db, run_id)
+            except Exception:  # noqa: BLE001 - one broken match must not stop the others; retried on the next pass
+                log.exception("metrics were not recalculated after a correction; old values stay marked as pending")
+    return done
+
+
+def _refresh_one(db: Database, run_id) -> bool:
+    with db.tx() as conn:
+        # the version is read before the events: a correction committed meanwhile leaves the run marked as pending
+        row = conn.execute("select f.version, f.match_id, m.sport from perception.metrics_refresh f"
+                           " join core.match m on m.id = f.match_id where f.run_id=%s and f.done_version < f.version"
+                           " for update of f skip locked", [run_id]).fetchone()
+        if row is None:
+            return False
+        set_scope(conn, [row["match_id"]])
+        events = conn.execute("select event_id, type_code, team_side, outcome, attrs from read.events_effective"
+                              " where match_id=%s order by t_ms, event_ref", [row["match_id"]]).fetchall()
+        sport = get_sport(row["sport"])
+        names = [m.name for m in sport.metrics if m.share is not None]
+        conn.execute("update perception.metric set stale=true where run_id=%s and name = any(%s) and scope='team'"
+                     " and period_no is null and t_start_ms is null", [run_id, names])
+        for m in event_metrics(sport, events):
+            mid = conn.execute(
+                "update perception.metric set value=%s, n_samples=%s, stale=false, computed_at=now()"
+                " where run_id=%s and name=%s and scope='team' and team_side=%s and period_no is null"
+                " and t_start_ms is null returning id",
+                [m["value"], m["n_samples"], run_id, m["name"], m["team_side"]]).fetchone()
+            if mid is None:
+                mid = conn.execute(
+                    "insert into perception.metric (run_id, match_id, name, scope, team_side, value, unit, n_samples)"
+                    " values (%s,%s,%s,'team',%s,%s,%s,%s) returning id",
+                    [run_id, row["match_id"], m["name"], m["team_side"], m["value"], m["unit"],
+                     m["n_samples"]]).fetchone()
+            conn.execute("delete from perception.metric_evidence where metric_id=%s", [mid["id"]])
+            refs = [e["event_id"] for e in m["events"] if e["event_id"] is not None][:MAX_EVIDENCE]
+            conn.execute("insert into perception.metric_evidence (metric_id, event_id) select %s, unnest(%s::bigint[])",
+                         [mid["id"], refs])
+        conn.execute("update perception.metrics_refresh set done_version=%s, done_at=now() where run_id=%s",
+                     [row["version"], run_id])
+    log.info("metrics recalculated after a correction", extra={"n_events": len(events)})
+    return True

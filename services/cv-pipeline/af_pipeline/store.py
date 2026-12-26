@@ -10,12 +10,15 @@ Rules (see the architecture docs):
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import tempfile
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Protocol
 
-from af_common.hashing import canonical_json, sha256_bytes, stable_hash
+from af_common.hashing import canonical_json, sha256_bytes, sha256_file, stable_hash
 from af_common.s3 import S3Client
 
 MANIFEST = "manifest.json"
@@ -24,7 +27,9 @@ SUCCESS = "_SUCCESS"
 
 class ArtifactStore(Protocol):
     def put(self, key: str, data: bytes) -> None: ...
+    def put_file(self, key: str, path: Path) -> None: ...
     def get(self, key: str) -> bytes: ...
+    def get_file(self, key: str, path: Path) -> None: ...
     def exists(self, key: str) -> bool: ...
     def list(self, prefix: str) -> list[str]: ...
     def delete_prefix(self, prefix: str) -> int: ...
@@ -44,12 +49,22 @@ class LocalStore:
         return p
 
     def put(self, key: str, data: bytes) -> None:
+        self._write(key, lambda f: f.write(data))
+
+    def put_file(self, key: str, path: Path) -> None:
+        with path.open("rb") as src:
+            self._write(key, lambda f: shutil.copyfileobj(src, f, 1 << 20))
+
+    def get_file(self, key: str, path: Path) -> None:
+        shutil.copyfile(self._path(key), path)
+
+    def _write(self, key: str, fill: Callable) -> None:
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
         try:
             with os.fdopen(fd, "wb") as f:
-                f.write(data)
+                fill(f)
             os.replace(tmp, path)
         except BaseException:
             if os.path.exists(tmp):
@@ -86,6 +101,12 @@ class S3Store:
     def put(self, key: str, data: bytes) -> None:
         self.c.put_bytes(key, data)
 
+    def put_file(self, key: str, path: Path) -> None:
+        self.c.put_file(key, str(path))
+
+    def get_file(self, key: str, path: Path) -> None:
+        self.c.get_file(key, str(path))
+
     def get(self, key: str) -> bytes:
         return self.c.get_bytes(key)
 
@@ -106,14 +127,18 @@ def attempt_prefix(run_id: str, stage: str, attempt: int) -> str:
 def commit_files(
     store: ArtifactStore,
     prefix: str,
-    files: dict[str, bytes],
+    files: Mapping[str, bytes | Path],
     *,
     meta: dict | None = None,
 ) -> str:
     """Write the attempt's files and return ``output_hash`` (depends only on the content)."""
-    hashes = {name: sha256_bytes(data) for name, data in sorted(files.items())}
+    hashes = {name: sha256_file(data) if isinstance(data, Path) else sha256_bytes(data)
+              for name, data in sorted(files.items())}
     for name, data in files.items():
-        store.put(prefix + name, data)
+        if isinstance(data, Path):
+            store.put_file(prefix + name, data)
+        else:
+            store.put(prefix + name, data)
     manifest = {"files": hashes, "meta": meta or {}}
     store.put(prefix + MANIFEST, canonical_json(manifest))
     store.put(prefix + SUCCESS, b"")
@@ -121,6 +146,35 @@ def commit_files(
 
 
 def read_manifest(store: ArtifactStore, prefix: str) -> dict:
-    import json
-
     return json.loads(store.get(prefix + MANIFEST))
+
+
+class LazyFiles(Mapping[str, bytes]):
+    """Files of a stage as ``name -> content``, read one at a time when asked for."""
+
+    def __init__(self, names: list[str], read: Callable[[str], bytes]) -> None:
+        self._names, self._read = sorted(names), read
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._names:
+            raise KeyError(name)
+        return self._read(name)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+
+def result_files(files: Mapping[str, bytes | Path]) -> LazyFiles:
+    def read(name: str) -> bytes:
+        data = files[name]
+        return data.read_bytes() if isinstance(data, Path) else data
+
+    return LazyFiles(list(files), read)
+
+
+def stored_files(store: ArtifactStore, prefix: str) -> LazyFiles:
+    """Files of a committed attempt, by its manifest: used to replay DB rows on a cache hit."""
+    return LazyFiles(list(read_manifest(store, prefix)["files"]), lambda name: store.get(prefix + name))

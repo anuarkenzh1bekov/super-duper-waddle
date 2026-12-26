@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 import psycopg
@@ -19,7 +20,7 @@ from psycopg.types.json import Jsonb
 from af_common.hashing import canonical_json, sha256_bytes
 from af_contracts import Gate
 from af_pipeline.stages.base import DbOps, StageContext, StageImpl, StageResult
-from af_sports import get_sport
+from af_sports import event_metrics, get_sport
 
 FPS = 25.0
 
@@ -54,7 +55,8 @@ class Probe(StageImpl):
         self.maybe_fail(ctx)
         a = ctx.assets[0] if ctx.assets else {}
         probe = {
-            "duration_ms": int(ctx.cfg("mock.duration_ms")),
+            # the real length of the uploaded video, unless the run sets another one
+            "duration_ms": int(ctx.cfg("mock.duration_ms") or a.get("duration_ms") or 600_000),
             "fps": a.get("fps") or FPS,
             "width": a.get("width") or 1920,
             "height": a.get("height") or 1080,
@@ -149,35 +151,37 @@ class Detect(StageImpl):
         self.maybe_fail(ctx)
         d = ctx.read_json("probe", "probe.json")["duration_ms"]
         chunk_ms = int(ctx.cfg("chunk_ms"))
-        fps = int(ctx.cfg("analysis_fps"))
         n = max(1, -(-d // chunk_ms))
         files: dict[str, bytes] = {}
         for i in range(n):
-            ctx.check_cancelled()
+            name = f"chunk_{i:04d}.json"
             t0, t1 = i * chunk_ms, min(d, (i + 1) * chunk_ms)
-            rng = _rng(ctx, f"detect:{i}")
-            frames = (t1 - t0) * fps // 1000
-            body = {
-                "chunk_no": i, "t_start_ms": t0, "t_end_ms": t1, "n_frames": frames,
-                "n_person": frames * rng.randint(20, 25), "n_ball": int(frames * rng.uniform(0.6, 0.9)),
-            }
-            files[f"chunk_{i:04d}.json"] = _j(body)
+            files[name] = ctx.checkpoint(name, partial(self.compute_chunk, ctx, i, t0, t1))
             ctx.progress((i + 1) / n)
         return StageResult(files=files, quality={"chunks": n})
 
+    def compute_chunk(self, ctx: StageContext, i: int, t0: int, t1: int) -> bytes:
+        rng = _rng(ctx, f"detect:{i}")
+        frames = (t1 - t0) * int(ctx.cfg("analysis_fps")) // 1000
+        return _j({
+            "chunk_no": i, "t_start_ms": t0, "t_end_ms": t1, "n_frames": frames,
+            "n_person": frames * rng.randint(20, 25), "n_ball": int(frames * rng.uniform(0.6, 0.9)),
+        })
+
     def build_db_ops(self, run, match, files) -> DbOps | None:
         # stage_run_id is unknown when replaying from cache: the runner fills it in
-        chunks = [(name, json.loads(data)) for name, data in sorted(files.items()) if name.startswith("chunk_")]
+        chunks = [(name, sha256_bytes(data), json.loads(data)) for name, data in sorted(files.items())
+                  if name.startswith("chunk_")]
 
         def ops(conn: psycopg.Connection) -> None:
             sr = conn.execute(
                 "select id from perception.stage_run where run_id=%s and stage='detect'", [run["id"]]
             ).fetchone()["id"]
-            for name, c in chunks:
+            for name, digest, c in chunks:
                 conn.execute(
                     "insert into perception.stage_chunk (stage_run_id, chunk_no, t_start_ms, t_end_ms,"
                     " cache_key, artifact_key) values (%s,%s,%s,%s,%s,%s)",
-                    [sr, c["chunk_no"], c["t_start_ms"], c["t_end_ms"], sha256_bytes(files[name]), name],
+                    [sr, c["chunk_no"], c["t_start_ms"], c["t_end_ms"], digest, name],
                 )
 
         return ops
@@ -432,18 +436,11 @@ class Metrics(StageImpl):
         rng = _rng(ctx, "metrics")
         out: list[dict[str, Any]] = []
 
-        def share(name: str, unit: str, type_code: str, ok: Any) -> None:
-            for side in ("A", "B"):
-                sel = [e for e in events if e["type_code"] == type_code and e["team_side"] == side]
-                if not sel:
-                    continue
-                good = [e for e in sel if ok(e)]
-                out.append({"name": name, "scope": "team", "team_side": side, "unit": unit,
-                            "value": round(100 * len(good) / len(sel), 2), "n_samples": len(sel),
-                            "evidence_seq": [e["sequence_no"] for e in sel[:50]]})
+        for m in event_metrics(get_sport(ctx.sport), events):
+            used = m.pop("events")
+            out.append({**m, "evidence_seq": [e["sequence_no"] for e in used[:50]]})
 
         if ctx.sport == "football":
-            share("pass_accuracy", "%", "pass", lambda e: e["outcome"] == "success")
             for side in ("A", "B"):
                 rows = [r for r in state if r["team_side"] == side]
                 out.append({"name": "possession_share", "scope": "team", "team_side": side, "unit": "%",
@@ -458,9 +455,6 @@ class Metrics(StageImpl):
                                 "track_id": t["track_id"], "unit": "m",
                                 "value": round(rng.uniform(4000, 11000), 1),
                                 "n_samples": t["n_frames"], "evidence_seq": []})
-        else:
-            share("attack_efficiency", "%", "attack", lambda e: e["attrs"].get("kill"))
-            share("serve_in_rate", "%", "serve", lambda e: e["attrs"].get("in_play"))
         return StageResult(files={"metrics.json": _j({"metrics": out})}, quality={"n_metrics": len(out)})
 
     def build_db_ops(self, run, match, files) -> DbOps | None:
