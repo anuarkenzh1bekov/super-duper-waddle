@@ -75,4 +75,6 @@ ERROR   af.api  GET /v1/auth/me failed: the database is not available  [request_
 * The bucket is private. Media is served by Caddy after `forward_auth` to `/internal/media-auth`; the api signs that one request and the signature never reaches the browser.
 * MinIO stopped publishing images on Docker Hub, so the stack uses the build of Chainguard, pinned by digest.
 * The line with the verdict and the numbers is written by code in English; the text of the model follows the language of the question.
+* Prometheus and Grafana are not in `docker-compose.yml`. The services export metrics and a scrape config is in `infra/observability/prometheus.yml`.
+* The agent is the only service with access to the internet, and that access is not limited to the address of the model.
 * Dependency versions are pinned in `constraints.txt` (regenerate it with `pip freeze --exclude-editable` after an upgrade).
