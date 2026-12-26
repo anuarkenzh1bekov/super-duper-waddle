@@ -280,3 +280,16 @@ def test_description_tells_what_the_plan_can_use():
 def test_misspelled_or_incomplete_specs_are_refused(bad):
     with pytest.raises(ValueError):
         CohortSpec.model_validate(bad)
+
+
+def test_groups_without_events_are_shown_as_zero():
+    ev = [Event("s", "shot", 400_000, "B", 2, None, 0.9)]
+    tb = box(ev)
+    assert tb.aggregate(EventFilter(types=["shot"]), group_by="team_side").data["rows"] == {"A": 0, "B": 1}
+    assert tb.aggregate(EventFilter(types=["shot"]), group_by="period_no").data["rows"] == {"1": 0, "2": 1}
+    d = tb.aggregate(EventFilter(types=["shot", "pass"]), op="share", group_by="type_code").data
+    assert d["rows"] == {"pass": 0.0, "shot": 1.0}
+    assert tb.aggregate(EventFilter(types=["shot"], team_side="B"), group_by="team_side").data["rows"] == {"B": 1}
+    assert tb.aggregate(EventFilter(types=["pass"])).data["rows"] == {"all": 0}
+    mean = tb.aggregate(EventFilter(types=["shot"]), op="mean", field="t_ms", group_by="team_side").data["rows"]
+    assert mean == {"A": None, "B": 400_000}

@@ -48,7 +48,7 @@ def test_added_event_is_checked_and_gets_its_period_from_the_time(env):
 
 def test_second_edit_keeps_the_first_and_revert_undoes_only_its_own_fields(env):
     mid, _ = ready_match(env)
-    ev = next(e for e in events_of(env, mid) if e["type_code"] == "pass")
+    ev = events_of(env, mid)[0]
     other = "B" if ev["team_side"] == "A" else "A"
     assert corr(env, mid, action="edit", target_id=eid(ev), payload={"team_side": other}).status_code == 201
     second = corr(env, mid, action="edit", target_id=eid(ev), payload={"x_cm": 777}).json()["id"]
@@ -85,8 +85,11 @@ def pass_accuracy(env, mid, side):
 
 def test_metrics_follow_the_corrections(env):
     mid, _ = ready_match(env)
-    first = next(e for e in events_of(env, mid) if e["type_code"] == "pass" and e["team_side"] == "A")
-    corr(env, mid, action="edit", target_id=eid(first), payload={"outcome": "fail"})  # at least one failed pass
+    # the generated match may have no passes of this team: make one that failed and one that did not
+    for e, outcome in zip(events_of(env, mid), ("fail", "success"), strict=False):
+        r = corr(env, mid, action="edit", target_id=eid(e),
+                 payload={"type_code": "pass", "team_side": "A", "outcome": outcome})
+        assert r.status_code == 201
     passes = [e for e in events_of(env, mid) if e["type_code"] == "pass" and e["team_side"] == "A"]
     refresh_metrics(env.eng.db, limit=1000)  # what earlier tests left in this database
     before, pending = pass_accuracy(env, mid, "A")

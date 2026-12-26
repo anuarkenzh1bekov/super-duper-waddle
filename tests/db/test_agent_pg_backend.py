@@ -77,7 +77,7 @@ def test_backend_knows_our_team_and_the_metrics(setup):
 
 def test_version_changes_when_an_edited_event_is_edited_again(setup, pg):
     _, mid, agent_db = setup
-    ev = next(e for e in PgBackend(agent_db, mid).events() if e.type_code == "pass")
+    ev = PgBackend(agent_db, mid).events()[0]
     seen = [PgBackend(agent_db, mid).correction_version()]
     with psycopg.connect(pg("api_rw"), autocommit=True) as c:
         run_id = c.execute("select run_id from perception.active_run where match_id=%s", [mid]).fetchone()[0]

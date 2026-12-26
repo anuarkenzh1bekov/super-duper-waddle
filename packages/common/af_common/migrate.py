@@ -11,12 +11,17 @@ without extra privileges.
 
 from __future__ import annotations
 
+import logging
 import os
-import sys
+import time
 from pathlib import Path
 
 import psycopg
 from psycopg import sql
+
+from af_common.jsonlog import setup_logging
+
+log = logging.getLogger("af.migrate")
 
 OWNER_ROLE = "af_owner"
 LOGIN_ROLES = ("api_rw", "pipeline_rw", "agent_ro", "eval_rw", "metrics_ro")
@@ -29,6 +34,18 @@ def default_migrations_dir() -> Path:
         return Path(env)
     # .../packages/common/af_common/migrate.py -> repo root -> infra/migrations/versions
     return Path(__file__).resolve().parents[3] / "infra" / "migrations" / "versions"
+
+
+def _with_retry(change, attempts: int = 30) -> None:
+    """Roles belong to the whole cluster, but an advisory lock works inside one database only. Migrations of two
+    databases of one cluster (parallel tests) can therefore change a role at the same moment; the loser tries again."""
+    for n in range(attempts):
+        try:
+            return change()
+        except (psycopg.errors.InternalError_, psycopg.errors.DuplicateObject, psycopg.errors.UniqueViolation) as e:
+            if n == attempts - 1 or (isinstance(e, psycopg.errors.InternalError_) and "concurrently" not in str(e)):
+                raise
+            time.sleep(0.02 * (n + 1))
 
 
 def ensure_roles(conn: psycopg.Connection, passwords: dict[str, str] | None = None) -> None:
@@ -81,7 +98,9 @@ def migrate(
 
     applied_now: list[str] = []
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
-        ensure_roles(conn, passwords)
+        # two migrations of one database at the same time (a second deploy) wait for each other
+        conn.execute("select pg_advisory_lock(727211, 1)")
+        _with_retry(lambda: ensure_roles(conn, passwords))
         dbname = conn.execute("select current_database()").fetchone()[0]
         conn.execute(
             sql.SQL("GRANT CREATE, CONNECT ON DATABASE {} TO {}").format(
@@ -101,6 +120,7 @@ def migrate(
             version = path.stem
             if version in done:
                 continue
+            log.info("applying %s", version)
             with conn.transaction():
                 conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(OWNER_ROLE)))
                 # psycopg uses the simple protocol without parameters, so several statements can run in one call
@@ -114,17 +134,23 @@ def migrate(
 
 
 def main() -> int:
+    setup_logging()
     dsn = os.environ.get("AF_ADMIN_DATABASE_URL")
     if not dsn:
-        print("AF_ADMIN_DATABASE_URL is required", file=sys.stderr)
+        log.error("AF_ADMIN_DATABASE_URL is required")
         return 2
     passwords = {
         r: os.environ[f"AF_DB_PASSWORD_{r.upper()}"]
         for r in LOGIN_ROLES
         if os.environ.get(f"AF_DB_PASSWORD_{r.upper()}")
     }
-    versions = migrate(dsn, passwords=passwords)
-    print(f"applied: {versions or 'nothing (up to date)'}")
+    try:
+        versions = migrate(dsn, passwords=passwords)
+    except (psycopg.Error, RuntimeError):
+        # every file is one transaction: the database stays at the last version that was applied completely
+        log.critical("the database was not migrated; the services must not start", exc_info=True)
+        return 1
+    log.info("the database is up to date, applied now: %s", ", ".join(versions) or "nothing")
     return 0
 
 

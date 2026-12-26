@@ -7,6 +7,7 @@ from typing import Protocol
 
 import httpx
 
+from af_common.jsonlog import context
 from af_common.settings import Settings
 
 
@@ -27,7 +28,7 @@ class HttpAgentClient:
     def ask(self, match_id: uuid.UUID, question: str) -> str:
         try:
             r = httpx.post(f"{self.url}/internal/v1/hypotheses", json={"match_id": str(match_id), "question": question},
-                           headers={"x-service-token": self.token}, timeout=self.timeout)
+                           headers={"x-service-token": self.token, "x-request-id": context("request_id")}, timeout=self.timeout)
             r.raise_for_status()
             return r.json()["hypothesis_id"]
         except httpx.HTTPStatusError as e:

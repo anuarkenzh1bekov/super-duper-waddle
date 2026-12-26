@@ -83,6 +83,11 @@ def bind(**kwargs: Any) -> contextvars.Token:
     return _ctx.set({**_ctx.get(), **{k: str(v) for k, v in kwargs.items() if v is not None}})
 
 
+def context(key: str) -> str:
+    """One field of the current log context, "" if it is not set."""
+    return _ctx.get().get(key, "")
+
+
 def reset(token: contextvars.Token) -> None:
     _ctx.reset(token)
 
@@ -203,7 +208,9 @@ class TextFormatter(logging.Formatter):
     """``time LEVEL logger  message  key=value ...`` and, for errors, an indented what/where/cause/hint/trace block."""
 
     def format(self, record: logging.LogRecord) -> str:
-        fields = " ".join(f"{k}={self._value(v)}" for k, v in _fields(record).items())
+        in_message = ("method", "path", "status") if record.name == "af.access" else ()
+        fields = " ".join(f"{k}={self._value(v)}" for k, v in _fields(record).items()
+                          if v not in ("", None) and k not in in_message)
         msg = redact(record.getMessage()).replace("\n", "\\n")
         head = f"{_stamp(record)} {record.levelname:<7} {record.name}  {msg}" + (f"  [{fields}]" if fields else "")
         err = _error(record)
@@ -258,7 +265,7 @@ def setup_logging(level: str | None = None, fmt: str | None = None) -> None:
         lg.handlers[:], lg.propagate = [], True
     # the api writes its own access line (with the reason of a failure and without tokens in the path)
     logging.getLogger("uvicorn.access").disabled = True
-    for noisy in ("botocore", "boto3", "urllib3", "httpx", "httpcore", "s3transfer"):
+    for noisy in ("botocore", "boto3", "urllib3", "httpx", "httpx2", "httpcore", "s3transfer"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.captureWarnings(True)
     threading.excepthook = _thread_crash

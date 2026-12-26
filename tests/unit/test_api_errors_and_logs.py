@@ -2,15 +2,18 @@
 
 import json
 import logging
+import uuid
 from contextlib import contextmanager
 
+import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from af_api.agent_client import HttpAgentClient
 from af_api.app import create_app
 from af_api.ratelimit import client_ip
-from af_common.jsonlog import JsonFormatter
+from af_common.jsonlog import JsonFormatter, log_context
 from af_common.settings import Settings
 from af_common.tokens import hash_token
 
@@ -163,3 +166,16 @@ def test_every_operation_declares_its_response():
             if "$ref" not in schema:
                 untyped.append(f"{method} {path}")
     assert untyped == []
+
+
+def test_the_request_id_is_passed_on_to_the_agent(monkeypatch):
+    seen = {}
+
+    def post(url, **kw):
+        seen.update(kw["headers"])
+        return httpx.Response(202, json={"hypothesis_id": "h"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    with log_context(request_id="req-7"):
+        assert HttpAgentClient(Settings()).ask(uuid.uuid4(), "q") == "h"
+    assert seen["x-request-id"] == "req-7"

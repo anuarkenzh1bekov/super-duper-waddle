@@ -44,7 +44,10 @@ class Database:
             dsn,
             min_size=min_size,
             max_size=max_size,
-            kwargs={"row_factory": dict_row},
+            kwargs={"row_factory": dict_row, "connect_timeout": 5},
+            # a connection that died with a restart of the server is replaced before anybody gets it
+            check=ConnectionPool.check_connection,
+            timeout=5,  # while the database is away a request fails soon instead of holding a thread for long
             open=False,
         )
 

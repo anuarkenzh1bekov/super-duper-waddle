@@ -1,9 +1,15 @@
 """Permission matrix: each test connects AS the role it checks."""
 
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
 import psycopg
 import pytest
 
+from af_common.db import Database
 from af_common.ids import new_id
+from af_common.migrate import LOGIN_ROLES, migrate
+from tests.conftest import PG_ADMIN_DSN, ROLE_PASSWORD
 from tests.helpers import seed_match
 
 pytestmark = pytest.mark.db
@@ -133,3 +139,32 @@ def test_agent_role_writes_only_the_agent_schema_and_api_only_reads_it(pg):
         denied(c, "insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [new_id(), mid])
     with conn(pg, "metrics_ro") as c:
         denied(c, "select * from agent.hypothesis")
+
+
+def test_a_restart_of_the_database_is_not_noticed_by_the_next_request(pg):
+    """The pool keeps connections that died with the server; a request must get a working one."""
+    db = Database(pg("api_rw"), min_size=2, max_size=2)
+    db.open()
+    try:
+        assert db.check()
+        with psycopg.connect(pg(), autocommit=True) as c:
+            c.execute("select pg_terminate_backend(pid) from pg_stat_activity where usename='api_rw'"
+                      " and datname = current_database()")
+        assert db.check() and db.check()
+    finally:
+        db.close()
+
+
+def test_migrations_of_several_databases_can_run_at_the_same_time():
+    def one(_):
+        name = f"af_par_{uuid.uuid4().hex[:8]}"
+        with psycopg.connect(PG_ADMIN_DSN, autocommit=True) as c:
+            c.execute(f"create database {name}")
+            try:
+                dsn = psycopg.conninfo.make_conninfo(PG_ADMIN_DSN, dbname=name)
+                return migrate(dsn, passwords={r: ROLE_PASSWORD for r in LOGIN_ROLES})
+            finally:
+                c.execute(f"drop database {name} with (force)")
+
+    with ThreadPoolExecutor(6) as pool:
+        assert all(len(done) >= 6 for done in pool.map(one, range(12)))

@@ -150,16 +150,19 @@ class ToolBox:
         if op == "mean":
             if field not in FIELD_UNITS:
                 raise ToolError("bad_aggregate", {"field": field, "known": sorted(FIELD_UNITS)})
-        groups: dict[Any, list[Event]] = defaultdict(list)
+        # groups without events are shown too: "0 shots" is an answer, a missing row is not
+        expected = {"team_side": [flt.team_side] if flt.team_side else ["A", "B"], "type_code": flt.types or [],
+                    "period_no": [flt.period_no] if flt.period_no else list(self._periods), None: ["all"]}[group_by]
+        groups: dict[Any, list[Event]] = {key: [] for key in expected}
         for e in sel:
             key = getattr(e, group_by) if group_by else "all"
-            groups["unknown" if key is None else key].append(e)
+            groups.setdefault("unknown" if key is None else key, []).append(e)
         rows = {}
         for key, evs in groups.items():
             if op == "count":
                 rows[str(key)] = len(evs)
             elif op == "share":
-                rows[str(key)] = len(evs) / len(sel)
+                rows[str(key)] = len(evs) / len(sel) if sel else None
             else:
                 vals = [getattr(e, field) for e in evs if getattr(e, field) is not None]
                 rows[str(key)] = sum(vals) / len(vals) if vals else None

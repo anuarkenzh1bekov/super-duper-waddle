@@ -133,3 +133,10 @@ def test_unserializable_and_multiline_values_do_not_break_a_record():
     log, buf = capture(TextFormatter())
     log.warning("odd", extra={"value": object(), "text": "a\nb"})
     assert len(buf.getvalue().splitlines()) == 1
+
+
+def test_text_access_line_does_not_repeat_itself():
+    rec = logging.getLogger("af.access").makeRecord("af.access", logging.INFO, "f", 1, "GET /v1/x -> 200", (), None, extra={
+        "method": "GET", "path": "/v1/x", "status": 200, "ms": 3, "client": ""})
+    line = TextFormatter().format(rec)
+    assert line.count("/v1/x") == 1 and "ms=3" in line and "client" not in line and "status" not in line
