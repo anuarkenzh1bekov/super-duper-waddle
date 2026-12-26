@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from af_agent.model import DataBackend, Event, EventFilter, FollowedBySpec, ToolError, ToolResult
+from af_agent.model import CohortSpec, DataBackend, Event, EventFilter, ToolError, ToolResult
 from af_agent.verdict import VerdictPolicy, add_quality_caveat, decide_proportions, with_sensitivity
 from af_agent.verifier import result_id
 from af_sports import get_sport
@@ -17,6 +17,13 @@ from af_sports import get_sport
 MAX_ROWS = 200
 MAX_CALLS = 12
 LOW_CONF = 0.5
+FIELD_UNITS = {"confidence": "share", "t_ms": "ms", "x_att_cm": "cm", "y_att_cm": "cm"}
+STATE_UNITS = {"centroid_x_cm": "cm", "centroid_y_cm": "cm", "def_line_cm": "cm", "width_cm": "cm", "depth_cm": "cm",
+               "hull_area_cm2": "cm2"}
+
+
+def _args(m: Any) -> dict[str, Any]:
+    return m.model_dump(exclude_none=True)
 
 
 class ToolBox:
@@ -28,7 +35,8 @@ class ToolBox:
         self.results: dict[str, ToolResult] = {}
         self._events = sorted(backend.events(), key=lambda e: (e.t_ms, e.ref))
         self._periods = {p.period_no: p for p in backend.periods()}
-        self._zones = {z.code: z for z in get_sport(backend.sport).zones}
+        self._sport = get_sport(backend.sport)
+        self._zones = {z.code: z for z in self._sport.zones}
 
     # ------------------------------------------------------------------ plumbing
     def _spend(self) -> None:
@@ -41,15 +49,35 @@ class ToolBox:
         bad = [t for t in (f.types or []) if t not in known]
         if bad:
             raise ToolError("unknown_event_type", {"unknown": bad, "known": sorted(known)})
-        if f.zone and f.zone not in self._zones:
-            raise ToolError("unknown_zone", {"zone": f.zone, "known": sorted(self._zones)})
+        for zone in (f.zone, f.not_in_zone):
+            if zone and zone not in self._zones:
+                raise ToolError("unknown_zone", {"zone": zone, "known": sorted(self._zones)})
+        defs = [t for t in self._sport.event_types if not f.types or t.code in f.types]
+        for name, value in (f.attrs or {}).items():
+            if all(t.attr_errors({name: value}) for t in defs):
+                raise ToolError("unknown_attribute", {"attribute": name, "known": self._attributes()})
+        for name in [*(f.attr_min or {}), *(f.attr_max or {})]:
+            if not any(t.attrs_schema.get(name, {}).get("type") == "int" for t in defs):
+                raise ToolError("unknown_attribute", {"attribute": name, "known": self._attributes()})
+
+    def _validate_cohort(self, s: CohortSpec) -> None:
+        self._validate(s.trigger)
+        if s.predicate is not None:
+            self._validate(EventFilter(types=[s.predicate.type_code]))
+
+    def _attributes(self) -> dict[str, Any]:
+        return {t.code: dict(t.attrs_schema) for t in self._sport.event_types if t.attrs_schema}
 
     def _in_zone(self, e: Event, zone: str) -> bool:
         if e.x_att_cm is None or e.y_att_cm is None:
             return False
         z = self._zones[zone]
-        fx, fy = e.x_att_cm / self.b.pitch_length_cm, e.y_att_cm / self.b.pitch_width_cm
-        return z.x[0] <= fx <= z.x[1] and z.y[0] <= fy <= z.y[1]
+
+        def inside(cm: int, size: int, lo: float, hi: float) -> bool:
+            f = min(max(cm / size, 0.0), 1.0)  # a ball just over the line belongs to the nearest zone
+            return lo <= f < hi or f == hi == 1.0  # zones that touch do not share their border
+
+        return inside(e.x_att_cm, self.b.pitch_length_cm, *z.x) and inside(e.y_att_cm, self.b.pitch_width_cm, *z.y)
 
     def _select(self, f: EventFilter, pool: list[Event] | None = None) -> list[Event]:
         out = []
@@ -70,7 +98,13 @@ class ToolBox:
                 continue
             if f.zone and not self._in_zone(e, f.zone):
                 continue
+            if f.not_in_zone and (e.x_att_cm is None or e.y_att_cm is None or self._in_zone(e, f.not_in_zone)):
+                continue
             if f.attrs and any(e.attrs.get(k) != v for k, v in f.attrs.items()):
+                continue
+            if f.attr_min and any(e.attrs.get(k) is None or e.attrs[k] < v for k, v in f.attr_min.items()):
+                continue
+            if f.attr_max and any(e.attrs.get(k) is None or e.attrs[k] > v for k, v in f.attr_max.items()):
                 continue
             out.append(e)
         return out
@@ -88,7 +122,7 @@ class ToolBox:
         scope = {"sport": self.b.sport}
         res = ToolResult(
             result_id=result_id(tool, args, scope, self.b.correction_version()), tool=tool, scope=scope,
-            data=data, n=len(events) if n is None else n, quality=self._quality(events),
+            args=args, data=data, n=len(events) if n is None else n, quality=self._quality(events),
             event_refs=shown[:MAX_ROWS], truncated=len(shown) > MAX_ROWS, warnings=warnings or [])
         self.results[res.result_id] = res
         return res
@@ -101,7 +135,8 @@ class ToolBox:
             counts[e.type_code] += 1
         data = {"sport": self.b.sport, "event_counts": dict(sorted(counts.items())),
                 "periods": [p.__dict__ for p in sorted(self._periods.values(), key=lambda p: p.period_no)],
-                "zones": sorted(self._zones), "event_types": sorted(self.b.event_types())}
+                "zones": sorted(self._zones), "event_types": sorted(self.b.event_types()),
+                "attributes": self._attributes(), "metrics": self.b.metric_names(), "our_side": self.b.our_side}
         return self._finish("describe_data", {}, data, self._events)
 
     def aggregate(self, flt: EventFilter, *, op: str = "count", group_by: str | None = None,
@@ -113,11 +148,12 @@ class ToolBox:
                                               "group_by": ["type_code", "team_side", "period_no"]})
         sel = self._select(flt)
         if op == "mean":
-            if field not in ("confidence", "t_ms", "x_att_cm", "y_att_cm"):
-                raise ToolError("bad_aggregate", {"field": field})
+            if field not in FIELD_UNITS:
+                raise ToolError("bad_aggregate", {"field": field, "known": sorted(FIELD_UNITS)})
         groups: dict[Any, list[Event]] = defaultdict(list)
         for e in sel:
-            groups[getattr(e, group_by) if group_by else "all"].append(e)
+            key = getattr(e, group_by) if group_by else "all"
+            groups["unknown" if key is None else key].append(e)
         rows = {}
         for key, evs in groups.items():
             if op == "count":
@@ -127,21 +163,28 @@ class ToolBox:
             else:
                 vals = [getattr(e, field) for e in evs if getattr(e, field) is not None]
                 rows[str(key)] = sum(vals) / len(vals) if vals else None
-        args = {"flt": flt.model_dump(), "op": op, "group_by": group_by, "field": field}
-        return self._finish("aggregate", args, {"rows": dict(sorted(rows.items())), "total": len(sel)}, sel)
+        args = {"flt": _args(flt), "op": op, "group_by": group_by, "field": field}
+        data = {"rows": dict(sorted(rows.items())), "total": len(sel)}
+        if op != "count":
+            data["unit"] = "share" if op == "share" else FIELD_UNITS[field]
+        return self._finish("aggregate", args, data, sel)
 
-    def list_events(self, flt: EventFilter, limit: int = 50) -> ToolResult:
-        self._spend()
+    def _ordered(self, flt: EventFilter, order_by: str) -> list[Event]:
         self._validate(flt)
         sel = self._select(flt)
+        return sorted(sel, key=lambda e: (-e.confidence, e.t_ms, e.ref)) if order_by == "confidence" else sel
+
+    def list_events(self, flt: EventFilter, *, order_by: str = "time", limit: int = 50) -> ToolResult:
+        self._spend()
+        sel = self._ordered(flt, order_by)
         limit = max(1, min(limit, 50))
         rows = [{"ref": e.ref, "type": e.type_code, "t_ms": e.t_ms, "team": e.team_side,
                  "outcome": e.outcome, "confidence": e.confidence} for e in sel[:limit]]
-        return self._finish("list_events", {"flt": flt.model_dump(), "limit": limit}, {"rows": rows}, sel,
+        return self._finish("list_events", {"flt": _args(flt), "order_by": order_by, "limit": limit}, {"rows": rows}, sel,
                             refs=[e.ref for e in sel[:limit]])
 
-    def _followed(self, spec: FollowedBySpec, pool: list[Event] | None = None) -> dict[str, Any]:
-        pred = spec.predicate
+    def _counted(self, spec: CohortSpec, pool: list[Event] | None = None) -> dict[str, Any]:
+        """Split the events of the group into counted (yes), not counted (no) and left out (censored)."""
         triggers, last_kept = [], {}
         for e in self._select(spec.trigger, pool):
             key = e.team_side
@@ -149,20 +192,30 @@ class ToolBox:
                 continue
             last_kept[key] = e.t_ms
             triggers.append(e)
+        if spec.outcome_is is not None:
+            known = [e for e in triggers if e.outcome is not None]
+            return self._split(triggers, [e for e in known if e.outcome == spec.outcome_is],
+                               [e for e in known if e.outcome != spec.outcome_is], [])
+        pred = spec.predicate
         candidates = [e for e in (pool if pool is not None else self._events) if e.type_code == pred.type_code
                       and (pred.outcome is None or e.outcome == pred.outcome)]
         followed, not_followed, censored = [], [], []
         for t in triggers:
             period = self._periods.get(t.period_no) if t.period_no is not None else None
-            hit = next((c for c in candidates if t.t_ms < c.t_ms <= t.t_ms + pred.within_ms
-                        and c.period_no == t.period_no and self._team_ok(pred.team, t, c)), None)
-            if hit:
+            if period is not None and t.t_ms + pred.within_ms > period.t_end_ms:
+                # The window runs past the end of the period. It is left out with or without a hit: to keep the
+                # hits and drop only the misses would raise the rate.
+                censored.append(t)
+            elif any(t.t_ms < c.t_ms <= t.t_ms + pred.within_ms and c.period_no == t.period_no
+                     and self._team_ok(pred.team, t, c) for c in candidates):
                 followed.append(t)
-            elif period is not None and t.t_ms + pred.within_ms > period.t_end_ms:
-                censored.append(t)  # the window runs past the end of the period: unknown, not a miss
             else:
                 not_followed.append(t)
         yes, no = (followed, not_followed) if pred.occurs else (not_followed, followed)
+        return self._split(triggers, yes, no, censored)
+
+    @staticmethod
+    def _split(triggers: list[Event], yes: list[Event], no: list[Event], censored: list[Event]) -> dict[str, Any]:
         n = len(yes) + len(no)
         return {"triggers": triggers, "yes": yes, "no": no, "censored": censored,
                 "k": len(yes), "n": n, "rate": (len(yes) / n) if n else None}
@@ -174,23 +227,30 @@ class ToolBox:
         same = trigger.team_side == cand.team_side
         return same if rule == "same" else (not same and cand.team_side is not None)
 
-    def followed_by(self, spec: FollowedBySpec) -> ToolResult:
+    def rate(self, spec: CohortSpec) -> ToolResult:
         self._spend()
-        self._validate(spec.trigger)
-        if spec.predicate.type_code not in set(self.b.event_types()):
-            raise ToolError("unknown_event_type", {"unknown": [spec.predicate.type_code],
-                                                   "known": sorted(self.b.event_types())})
-        r = self._followed(spec)
+        self._validate_cohort(spec)
+        r = self._counted(spec)
         data = {"n_triggers": len(r["triggers"]), "n_censored": len(r["censored"]), "k": r["k"], "n": r["n"],
                 "rate": r["rate"]}
-        return self._finish("followed_by", spec.model_dump(), data, r["triggers"], refs=[e.ref for e in r["yes"]])
+        return self._finish("rate", {"spec": _args(spec)}, data, r["triggers"], refs=[e.ref for e in r["yes"]])
 
-    def compare_cohorts(self, group: FollowedBySpec, baseline: FollowedBySpec, *,
-                        min_effect_pp: float | None = None) -> ToolResult:
+    def _min_effect_pp(self, spec: CohortSpec) -> float:
+        """The smallest difference that matters. A share that is also a metric of the sport has its own threshold."""
+        for m in self._sport.metrics:
+            if (spec.outcome_is and m.share and m.share.outcome and spec.trigger.types == [m.share.type_code]
+                    and m.min_effect is not None):
+                return m.min_effect
+        return self.policy.min_effect_pp
+
+    def compare_cohorts(self, group: CohortSpec, baseline: CohortSpec) -> ToolResult:
         self._spend()
         for s in (group, baseline):
-            self._validate(s.trigger)
-        a, b = self._followed(group), self._followed(baseline)
+            self._validate_cohort(s)
+        if (group.predicate, group.outcome_is) != (baseline.predicate, baseline.outcome_is):
+            raise ToolError("measures_differ", {"hint": "predicate and outcome_is must be the same in both groups"})
+        min_effect_pp = self._min_effect_pp(group)
+        a, b = self._counted(group), self._counted(baseline)
         warnings = []
         if {e.ref for e in a["triggers"]} & {e.ref for e in b["triggers"]}:
             raise ToolError("groups_overlap", {"hint": "the baseline must not contain the group's events"})
@@ -198,7 +258,7 @@ class ToolBox:
         events = a["triggers"] + b["triggers"]
         if a["n"] >= 1 and b["n"] >= 1:
             confident = [e for e in self._events if e.confidence >= LOW_CONF]
-            a2, b2 = self._followed(group, confident), self._followed(baseline, confident)
+            a2, b2 = self._counted(group, confident), self._counted(baseline, confident)
             v2 = decide_proportions(a2["k"], a2["n"], b2["k"], b2["n"], self.policy, min_effect_pp=min_effect_pp)
             v = with_sensitivity(v, v2)
         quality = self._quality(events)
@@ -209,15 +269,16 @@ class ToolBox:
                 "baseline": {"k": b["k"], "n": b["n"], "rate": b["rate"]},
                 "diff_pp": v.diff_pp, "ci_low_pp": v.ci_low_pp, "ci_high_pp": v.ci_high_pp,
                 "p_value": v.p_value, "verdict": v.label, "reason": v.reason, "caveats": list(v.caveats),
-                "policy_version": v.policy_version}
-        args = {"group": group.model_dump(), "baseline": baseline.model_dump(), "min_effect_pp": min_effect_pp}
+                "min_effect_pp": min_effect_pp, "policy_version": v.policy_version}
+        args = {"group": _args(group), "baseline": _args(baseline)}
         return self._finish("compare_cohorts", args, data, events, refs=[e.ref for e in a["yes"]], warnings=warnings)
 
     def get_metric(self, name: str, *, scope: str | None = None, team_side: str | None = None) -> ToolResult:
         self._spend()
         rows = self.b.metrics(name, scope, team_side)
         if not rows:
-            raise ToolError("unknown_metric", {"name": name})
+            raise ToolError("unknown_metric", {"name": name, "scope": scope, "team_side": team_side,
+                                               "known": [m["name"] for m in self.b.metric_names()]})
         return self._finish("get_metric", {"name": name, "scope": scope, "team_side": team_side},
                             {"rows": rows[:MAX_ROWS]}, [], n=len(rows))
 
@@ -225,8 +286,8 @@ class ToolBox:
                         field: str = "width_cm") -> ToolResult:
         self._spend()
         self._validate(flt)
-        if field not in ("centroid_x_cm", "centroid_y_cm", "def_line_cm", "width_cm", "depth_cm", "hull_area_cm2"):
-            raise ToolError("bad_field", {"field": field})
+        if field not in STATE_UNITS:
+            raise ToolError("bad_field", {"field": field, "known": sorted(STATE_UNITS)})
         vals, used = [], []
         for e in self._select(flt):
             if e.team_side is None:
@@ -237,20 +298,15 @@ class ToolBox:
                 vals.append(row[field])
                 used.append(e)
         data = {"n": len(vals), "mean": (sum(vals) / len(vals)) if vals else None,
-                "min": min(vals) if vals else None, "max": max(vals) if vals else None}
-        return self._finish("state_at_events", {"flt": flt.model_dump(), "side": side, "shift_ms": shift_ms,
+                "min": min(vals) if vals else None, "max": max(vals) if vals else None, "unit": STATE_UNITS[field]}
+        return self._finish("state_at_events", {"flt": _args(flt), "side": side, "shift_ms": shift_ms,
                                                 "field": field}, data, used)
 
-    def to_clips(self, refs: list[str], *, before_ms: int = 4000, after_ms: int = 6000,
-                 limit: int = 20) -> ToolResult:
+    def to_clips(self, flt: EventFilter, *, order_by: str = "time", limit: int = 20, before_ms: int = 4000,
+                 after_ms: int = 6000) -> ToolResult:
         self._spend()
-        by_ref = {e.ref: e for e in self._events}
-        unknown = [r for r in refs if r not in by_ref]
-        if unknown:
-            raise ToolError("unknown_event_ref", {"unknown": unknown[:10]})
-        clips = []
-        for r in refs[:max(1, min(limit, 50))]:
-            e = by_ref[r]
-            clips.append({"event_ref": r, "t_start_ms": max(0, e.t_ms - before_ms), "t_end_ms": e.t_ms + after_ms})
-        return self._finish("to_clips", {"refs": refs, "before_ms": before_ms, "after_ms": after_ms, "limit": limit},
-                            {"clips": clips}, [by_ref[c["event_ref"]] for c in clips])
+        sel = self._ordered(flt, order_by)[:max(1, min(limit, 50))]
+        clips = [{"event_ref": e.ref, "t_start_ms": max(0, e.t_ms - before_ms), "t_end_ms": e.t_ms + after_ms}
+                 for e in sel]
+        return self._finish("to_clips", {"flt": _args(flt), "order_by": order_by, "limit": limit,
+                                         "before_ms": before_ms, "after_ms": after_ms}, {"clips": clips}, sel)

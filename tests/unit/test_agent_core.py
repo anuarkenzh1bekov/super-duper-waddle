@@ -71,7 +71,7 @@ def test_sensitivity_and_caveat():
 
 
 def test_render_substitutes_and_rejects_invented_numbers():
-    res = {"abc": {"rate": 0.667, "n": 12, "nested": {"x": [7, 8]}}}
+    res = {"abc": {"rate": 0.667, "n": 12, "nested": {"x": [7, 8]}, "list": [1]}}
     assert render("Rate {{abc:$.rate}} of {{abc:$.n}} episodes, {{abc:$.nested.x[1]}}.", res) == \
         "Rate 66.7% of 12 episodes, 8."
     with pytest.raises(VerifyError) as e:
@@ -93,3 +93,65 @@ def test_result_id_is_deterministic_and_sensitive():
     assert a == result_id("aggregate", {"y": 2, "x": 1}, {"match": "m"}, 3)
     assert a != result_id("aggregate", {"x": 1, "y": 2}, {"match": "m"}, 4)  # edits changed the id
     assert len(a) == 16 and math.isfinite(1)
+
+
+@pytest.mark.parametrize("path, shown", [
+    ("p_value", "0.034"), ("tiny.p_value", "<0.001"), ("small", "0.42"), ("mid", "12.3"), ("whole", "12"),
+    ("diff_pp", "-3.5 pp"), ("share.rows.A", "42.0%"), ("m.rows[0].value", "81.5%"), ("d.rows[0].value", "9500 m"),
+    ("w.mean", "40.0 m"), ("t_ms", "61:05"), ("none", "no data")])
+def test_numbers_are_shown_with_their_unit_and_without_losing_meaning(path, shown):
+    res = {"r": {"p_value": 0.0342, "tiny": {"p_value": 0.00001}, "small": 0.42, "mid": 12.34, "whole": 12.0,
+                 "diff_pp": -3.5, "share": {"unit": "share", "rows": {"A": 0.42}},
+                 "m": {"rows": [{"value": 81.5, "unit": "%"}]}, "d": {"rows": [{"value": 9500.0, "unit": "m"}]},
+                 "w": {"unit": "cm", "mean": 4000}, "t_ms": 3_665_000, "none": None}}
+    assert render("{{r:$." + path + "}}", res) == shown
+
+
+def test_a_placeholder_must_point_to_one_value():
+    with pytest.raises(VerifyError) as e:
+        render("{{r:$.rows}}", {"r": {"rows": {"A": 1}}})
+    assert e.value.code == "not_a_value"
+
+
+@pytest.mark.parametrize("text", [
+    "About twenty shots.", "It happened twice.", "Около двадцати ударов.", "Потеряли мяч трижды.", "Три удара.",
+    "Примерно сорок процентов.", "Вдвое чаще.", "Жиырма соққы.", "Елу пайыз.", "Екі рет."])
+def test_numbers_in_words_are_rejected_in_three_languages(text):
+    with pytest.raises(VerifyError) as e:
+        render(text, {}, from_model=True)
+    assert e.value.code == "bare_number"
+
+
+@pytest.mark.parametrize("text", [
+    "The hypothesis is confirmed.", "This proves the point.", "Yes, it happens often.", "Гипотеза подтвердилась.",
+    "Это доказывает, что вы правы.", "Да, так и есть.", "Данных недостаточно.", "Нет, это не так.",
+    "Болжам расталды.", "Иә, солай.", "The difference is statistically significant."])
+def test_a_verdict_in_the_text_is_rejected_in_three_languages(text):
+    with pytest.raises(VerifyError) as e:
+        render(text, {}, from_model=True)
+    assert e.value.code == "verdict_in_text"
+
+
+@pytest.mark.parametrize("text", [
+    "In the second half we lost the ball more often in the final third.", "Во втором тайме он терял мяч чаще.",
+    "Чаще всего это было на своей половине поля, в последней трети.", "Екінші таймда доп жиі жоғалды."])
+def test_ordinary_words_are_not_taken_for_numbers(text):
+    assert render(text, {}, from_model=True) == text
+
+
+def test_numbers_of_the_wrong_team_are_rejected():
+    res = {"c": {"tool": "aggregate", "args": {"group_by": "team_side"}, "data": {"rows": {"A": 5, "B": 9}}},
+           "v": {"tool": "compare_cohorts", "args": {
+               "group": {"trigger": {"team_side": "A"}, "outcome_is": "success", "predicate": None},
+               "baseline": {"trigger": {"team_side": "B"}, "outcome_is": "success", "predicate": None}},
+               "data": {"group": {"rate": 0.5}, "baseline": {"rate": 0.4}}}}
+    ok = ["We shot {{c:$.data.rows.A}} times, the opponent {{c:$.data.rows.B}}.", "Team B: {{c:$.data.rows.B}} shots.",
+          "Наша команда: {{c:$.data.rows.A}}. Соперник: {{c:$.data.rows.B}}.", "Rate {{v:$.data.group.rate}}."]
+    bad = ["We shot {{c:$.data.rows.B}} times.", "Team B: {{c:$.data.rows.A}} shots.",
+           "Соперник бил {{c:$.data.rows.A}} раз.", "Our pass accuracy is {{v:$.data.baseline.rate}}."]
+    for text in ok:
+        render(text, res, from_model=True, our_side="A")
+    for text in bad:
+        with pytest.raises(VerifyError) as e:
+            render(text, res, from_model=True, our_side="A")
+        assert e.value.code == "wrong_team", text

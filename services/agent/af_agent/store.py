@@ -34,10 +34,10 @@ class PgStore:
         with self.db.tx() as conn:
             conn.execute(
                 "update agent.hypothesis set status=%s, kind=%s, verdict=%s, reason=%s, answer_text=%s,"
-                " text_source=%s, answer_status=%s, assumptions=%s, results=%s, error=%s, llm_calls=%s,"
+                " text_source=%s, answer_status=%s, assumptions=%s, warnings=%s, results=%s, error=%s, llm_calls=%s,"
                 " finished_at=now() where id=%s",
                 ["failed" if a.status == "error" else "done", a.kind, a.verdict, a.reason, a.text, a.text_source,
-                 a.status, Jsonb(a.assumptions), Jsonb(a.results), Jsonb(a.error) if a.error else None,
+                 a.status, Jsonb(a.assumptions), Jsonb(a.warnings), Jsonb(a.results), Jsonb(a.error) if a.error else None,
                  a.llm_calls, hypothesis_id])
 
     def fail(self, hypothesis_id: str, code: str) -> None:
@@ -45,13 +45,13 @@ class PgStore:
             conn.execute("update agent.hypothesis set status='failed', answer_status='error', error=%s,"
                          " finished_at=now() where id=%s", [Jsonb({"code": code}), hypothesis_id])
 
-    def fail_stale(self, older_than_minutes: int = 5) -> int:
-        """Called at startup: a restart loses in-flight work, so those rows must not stay 'running'."""
+    def fail_stale(self, older_than_s: float) -> int:
+        """Close questions that nobody works on any more: a restart loses the work in progress."""
         with self.db.tx() as conn:
             return conn.execute(
                 "update agent.hypothesis set status='failed', answer_status='error', finished_at=now(),"
                 " error='{\"code\": \"agent_restarted\"}' where status='running'"
-                " and created_at < now() - make_interval(mins => %s)", [older_than_minutes]).rowcount
+                " and created_at <= now() - make_interval(secs => %s)", [older_than_s]).rowcount
 
 
 @dataclasses.dataclass
@@ -68,4 +68,4 @@ class MemoryStore:
                                         answer=dataclasses.asdict(answer))
 
     def fail(self, hypothesis_id: str, code: str) -> None:
-        self.rows[hypothesis_id].update(status="failed", error=code)
+        self.rows[hypothesis_id].update(status="failed", error={"code": code})

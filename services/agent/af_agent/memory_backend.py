@@ -19,6 +19,7 @@ class MemoryBackend:
     metrics_: list[dict[str, Any]] = field(default_factory=list)
     team_state_: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     version: int = 0
+    our_side: str | None = "A"
 
     def events(self) -> list[Event]:
         return list(self.events_)
@@ -28,6 +29,14 @@ class MemoryBackend:
 
     def event_types(self) -> list[str]:
         return self.event_types_ or sorted({e.type_code for e in self.events_})
+
+    def metric_names(self) -> list[dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for m in self.metrics_:
+            d = out.setdefault(m["name"], {"name": m["name"], "unit": m.get("unit"), "scopes": []})
+            if m["scope"] not in d["scopes"]:
+                d["scopes"].append(m["scope"])
+        return list(out.values())
 
     def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]:
         return [m for m in self.metrics_ if m["name"] == name and (scope is None or m["scope"] == scope)

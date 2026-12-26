@@ -1,42 +1,47 @@
-"""Anthropic implementation of the LLMProvider interface.
-
-The only module that imports the vendor SDK. The key comes from settings (a SecretStr) and is never
-logged. Errors are converted to LLMError so callers do not depend on the SDK's exception types.
-"""
+"""Claude through the official SDK. The only module that knows the SDK."""
 
 from __future__ import annotations
 
-import logging
-from typing import Any
+import anthropic
 
-from af_agent.planner import LLMError
+from af_agent.llm import Call, http_reason
 from af_common.settings import Settings
 
-log = logging.getLogger("af.agent.llm")
+DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
 class AnthropicProvider:
-    def __init__(self, settings: Settings, client: Any | None = None) -> None:
-        self.model = settings.agent_llm_model
-        self.max_tokens = settings.agent_llm_max_tokens
-        if client is None:
-            import anthropic
-
-            key = settings.anthropic_api_key.get_secret_value()
-            if not key:
-                raise LLMError("AF_ANTHROPIC_API_KEY is not set")
-            client = anthropic.Anthropic(api_key=key, timeout=settings.agent_llm_timeout_seconds, max_retries=2)
-        self.client = client
+    def __init__(self, s: Settings, client: anthropic.Anthropic | None = None) -> None:
+        self.model = s.llm_model or DEFAULT_MODEL
+        self.max_tokens = s.llm_max_tokens
+        self.effort = s.llm_effort
+        key = s.llm_api_key.get_secret_value() or s.anthropic_api_key.get_secret_value()
+        self.client = client or anthropic.Anthropic(api_key=key, base_url=s.llm_base_url or None,
+                                                    timeout=s.llm_timeout_seconds, max_retries=1)
 
     def complete(self, system: str, user: str) -> str:
+        call = Call("anthropic", self.model)
+        extra = {"output_config": {"effort": self.effort}} if self.effort else {}
         try:
-            resp = self.client.messages.create(
-                model=self.model, max_tokens=self.max_tokens, system=system,
-                messages=[{"role": "user", "content": user}])
-        except Exception as e:  # noqa: BLE001 - vendor errors vary; log the type only, never the prompt
-            log.warning("llm call failed: %s", type(e).__name__)
-            raise LLMError("llm_call_failed") from e
-        text = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+            m = self.client.messages.create(model=self.model, max_tokens=self.max_tokens, system=system,
+                                            messages=[{"role": "user", "content": user}], **extra)
+        except anthropic.APIStatusError as e:
+            body = e.body if isinstance(e.body, dict) else {}
+            error = body.get("error") if isinstance(body.get("error"), dict) else {}
+            raise call.failed(http_reason(e.status_code), str(error.get("message") or ""), http_status=e.status_code,
+                              provider_request_id=e.request_id) from e
+        except anthropic.APITimeoutError as e:
+            raise call.failed("timeout") from e
+        except anthropic.APIConnectionError as e:
+            raise call.failed("unreachable", repr(e.__cause__)) from e
+        meta = {"provider_request_id": m._request_id, "stop_reason": m.stop_reason,
+                "tokens_in": m.usage.input_tokens, "tokens_out": m.usage.output_tokens}
+        if m.stop_reason == "refusal":
+            raise call.failed("refused", **meta)
+        if m.stop_reason in ("max_tokens", "model_context_window_exceeded"):
+            raise call.failed("cut_off", "raise AF_LLM_MAX_TOKENS", **meta)
+        text = "".join(b.text for b in m.content if b.type == "text")
         if not text.strip():
-            raise LLMError("empty_response")
+            raise call.failed("empty", **meta)
+        call.done(**meta)
         return text

@@ -1,43 +1,66 @@
-"""Typed building blocks shared by all agent tools (filters, predicates, errors, results)."""
+"""Typed building blocks shared by all agent tools (filters, cohorts, errors, results).
+
+A language model writes these structures, so unknown fields are errors: a misspelled filter that is silently ignored
+would give a wrong number that looks right."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Side = Literal["A", "B"]
+Outcome = Literal["success", "fail"]
 
 
-class EventFilter(BaseModel):
-    """Which events a tool looks at. Every field is validated against the sport's vocabulary."""
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    types: list[str] | None = None
-    team_side: Side | None = None
+
+class EventFilter(Strict):
+    """Which events to take. All conditions must hold; an empty filter takes everything."""
+
+    types: list[str] | None = Field(default=None, description="event types")
+    team_side: Side | None = Field(default=None, description="the team that did it")
     period_no: int | None = None
     t_from_ms: int | None = None
     t_to_ms: int | None = None
-    outcome: Literal["success", "fail"] | None = None
+    outcome: Outcome | None = None
     min_confidence: float | None = Field(default=None, ge=0, le=1)
-    zone: str | None = None
-    attrs: dict[str, str | int | bool] | None = None
+    zone: str | None = Field(default=None, description="only in this zone, seen in the direction of the team's attack")
+    not_in_zone: str | None = Field(default=None, description="everywhere except this zone")
+    attrs: dict[str, str | int | bool] | None = Field(default=None, description="attributes equal to these values")
+    attr_min: dict[str, int] | None = Field(default=None, description="whole-number attributes, not less than")
+    attr_max: dict[str, int] | None = Field(default=None, description="whole-number attributes, not more than")
 
 
-class Predicate(BaseModel):
-    """What should happen after a trigger event."""
+class Predicate(Strict):
+    """What happens after the event."""
 
     type_code: str
     within_ms: int = Field(gt=0, le=120_000)
-    team: Literal["same", "opponent", "any"] = "same"
-    outcome: Literal["success", "fail"] | None = None
-    occurs: bool = True  # False asks for "did NOT happen within the window"
+    team: Literal["same", "opponent", "any"] = Field(default="same", description="relative to the team of the event")
+    outcome: Outcome | None = None
+    occurs: bool = Field(default=True, description="false: it did NOT happen within the window")
 
 
-class FollowedBySpec(BaseModel):
+class CohortSpec(Strict):
+    """A group of events and what share of them is counted. Exactly one of ``predicate`` (what happened next) and
+    ``outcome_is`` (how the event itself ended) is given."""
+
     trigger: EventFilter
-    predicate: Predicate
-    dedupe_ms: int = Field(default=0, ge=0, le=60_000)
+    predicate: Predicate | None = None
+    outcome_is: Outcome | None = None
+    dedupe_ms: int = Field(default=0, ge=0, le=60_000, description="events of one team closer than this count once")
+
+    @model_validator(mode="after")
+    def _one_measure(self):
+        if (self.predicate is None) == (self.outcome_is is None):
+            raise ValueError("give exactly one of predicate and outcome_is")
+        if self.outcome_is is not None and self.trigger.outcome is not None:
+            raise ValueError("trigger.outcome must be empty when outcome_is is counted")
+        return self
 
 
 class ToolError(Exception):
@@ -48,7 +71,7 @@ class ToolError(Exception):
         self.code, self.params = code, params or {}
 
     def as_dict(self) -> dict[str, Any]:
-        return {"error": self.code, "params": self.params}
+        return {"code": self.code, "params": self.params}
 
 
 @dataclass(frozen=True)
@@ -78,10 +101,12 @@ class DataBackend(Protocol):
     sport: str
     pitch_length_cm: int
     pitch_width_cm: int
+    our_side: str | None
 
     def events(self) -> list[Event]: ...
     def periods(self) -> list[Period]: ...
     def event_types(self) -> list[str]: ...
+    def metric_names(self) -> list[dict[str, Any]]: ...
     def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]: ...
     def team_state(self, team_side: str, t_ms: int) -> dict[str, Any] | None: ...
     def correction_version(self) -> int: ...
@@ -92,6 +117,7 @@ class ToolResult:
     result_id: str
     tool: str
     scope: dict[str, Any]
+    args: dict[str, Any]
     data: dict[str, Any]
     n: int
     quality: dict[str, Any]

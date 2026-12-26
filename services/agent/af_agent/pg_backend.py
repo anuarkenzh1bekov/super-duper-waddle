@@ -35,7 +35,7 @@ class PgBackend:
 
     def _context(self) -> dict[str, Any]:
         if self._ctx is None:
-            rows = self._q("select sport, pitch_length_cm, pitch_width_cm, active_run_id "
+            rows = self._q("select sport, pitch_length_cm, pitch_width_cm, active_run_id, teams "
                            "from read.match_context where match_id = %s", [self.match_id])
             if not rows:
                 raise LookupError("match is not visible in this scope")
@@ -50,6 +50,10 @@ class PgBackend:
     def active_run_id(self) -> str | None:
         r = self._context()["active_run_id"]
         return str(r) if r else None
+
+    @property
+    def our_side(self) -> str | None:
+        return next((t["side"] for t in self._context()["teams"] or [] if t["is_ours"]), None)
 
     @property
     def pitch_length_cm(self) -> int:
@@ -82,6 +86,10 @@ class PgBackend:
                 "select code from read.sport_event_types where sport = %s order by code", [self.sport])]
         return list(self._types)
 
+    def metric_names(self) -> list[dict[str, Any]]:
+        return self._q("select name, min(unit) as unit, array_agg(distinct scope order by scope) as scopes "
+                       "from read.metrics_effective where match_id = %s group by name order by name", [self.match_id])
+
     def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]:
         rows = self._q("select name, scope, team_side, track_id, period_no, value, unit, n_samples, ci_low, ci_high "
                        "from read.metrics_effective where match_id = %s and name = %s "
@@ -98,11 +106,9 @@ class PgBackend:
         return self._state.get((team_side, (t_ms // 1000) * 1000))
 
     def correction_version(self) -> int:
-        """Changes whenever the active run or any effective event changes, without reading core.*."""
+        """Changes whenever the active run or any field of an effective event changes, without reading core.*."""
         if self._version is None:
-            agg = self._q("select count(*) as n, coalesce(sum(t_ms), 0) as t, "
-                          "coalesce(sum(case when is_corrected then 1 else 0 end), 0) as c "
-                          "from read.events_effective where match_id = %s", [self.match_id])[0]
-            self._version = int(stable_hash([str(self._context()["active_run_id"]), int(agg["n"]),
-                                             int(agg["t"]), int(agg["c"])])[:12], 16)
+            events = [[e.ref, e.type_code, e.t_ms, e.team_side, e.period_no, e.outcome, e.confidence, e.x_att_cm,
+                       e.y_att_cm] for e in self.events()]
+            self._version = int(stable_hash([self.active_run_id, events])[:12], 16)
         return self._version
