@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.datastructures import MutableHeaders
 
-from af_api import errors, metrics
+from af_api import errors, observe
 from af_api.agent_client import AgentClient, HttpAgentClient
+from af_api.observe import note
 from af_api.ratelimit import RateLimiter, client_ip
-from af_api.security import csrf_ok
+from af_api.security import CSRF_HEADER, csrf_ok
 from af_api.tasks import CeleryTaskSender, TaskSender
 from af_common.db import Database
 from af_common.jsonlog import setup_logging
@@ -22,14 +23,13 @@ from af_contracts import ErrorCode
 
 
 class _Guard:
-    """Rate limit, CSRF check and security headers as a pure ASGI middleware.
+    """Rate limit, CSRF check and the last line of defence against unexpected errors.
 
-    Unlike ``@app.middleware("http")`` it does not wrap the response body, so SSE streams pass through untouched
-    and a client disconnect reaches the endpoint directly."""
+    Pure ASGI: it does not wrap the response body, so SSE streams pass through untouched and a client disconnect
+    reaches the endpoint directly. It stands inside CORS and Observe, so its answers get their headers too."""
 
     SKIP_LIMIT = ("/healthz", "/readyz", "/metrics")
-    HEADERS = (("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
-               ("X-Frame-Options", "DENY"), ("Cache-Control", "no-store"))
+    MEDIA = "/internal/media-auth"  # called by the proxy for every range of a video and every viewer chunk
     SWEEP_EVERY_S = 300.0
 
     def __init__(self, app, settings: Settings) -> None:
@@ -40,28 +40,41 @@ class _Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope, receive)
-        limiter = scope["app"].state.limiter
+        note(request, client=client_ip(request))
+        started = False
+
+        async def tracked(message):
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            refusal = self._refuse(request)
+            if refusal:
+                return await refusal(scope, receive, send)
+            await self.app(scope, receive, tracked)
+        except Exception:  # noqa: BLE001 - everything known is handled by errors.install
+            resp = errors.unexpected(request)
+            if not started:  # otherwise the connection is closed and the client sees a broken answer
+                await resp(scope, receive, send)
+
+    def _refuse(self, request: Request):
+        limiter, path = request.app.state.limiter, request.url.path
         now = time.monotonic()
         if now - self._last_sweep > self.SWEEP_EVERY_S:  # idle keys must not pile up forever
             self._last_sweep = now
             limiter.sweep()
-        if request.url.path not in self.SKIP_LIMIT and self.s.rate_limit_enabled:
-            wait = limiter.check(f"ip:{client_ip(request)}", self.s.rate_limit_ip_per_minute, 60)
+        if path not in self.SKIP_LIMIT and self.s.rate_limit_enabled:
+            kind, limit = (("media", self.s.rate_limit_media_per_minute) if path == self.MEDIA
+                           else ("ip", self.s.rate_limit_ip_per_minute))
+            wait = limiter.check(f"{kind}:{client_ip(request)}", limit, 60)
             if wait:
-                resp = errors.problem(ErrorCode.RATE_LIMITED, 429, {"retry_after_seconds": int(wait)})
-                resp.headers["Retry-After"] = str(int(wait))
-                return await resp(scope, receive, send)
+                note(request, refused=True, error_code=ErrorCode.RATE_LIMITED.value, limit=f"{limit} per minute")
+                return errors.problem(ErrorCode.RATE_LIMITED, 429, {"retry_after_seconds": int(wait)})
         if not csrf_ok(request):
-            return await errors.problem(ErrorCode.CSRF, 403)(scope, receive, send)
-
-        async def send_with_headers(message):
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                for k, v in self.HEADERS:
-                    headers.setdefault(k, v)
-            await send(message)
-
-        await self.app(scope, receive, send_with_headers)
+            note(request, refused=True, error_code=ErrorCode.CSRF.value, reason=f"no {CSRF_HEADER} header")
+            return errors.problem(ErrorCode.CSRF, 403)
+        return None
 
 
 def create_app(settings: Settings | None = None, *, db: Database | None = None,
@@ -74,10 +87,14 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     async def lifespan(app: FastAPI):
         setup_logging()
         app.state.db = db or Database(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max)
-        if own_db:
-            app.state.db.open()
-        app.state.s3 = s3 or S3Client(s)
-        app.state.s3.ensure_bucket()
+        try:
+            if own_db:
+                app.state.db.open()
+            app.state.s3 = s3 or S3Client(s)
+            app.state.s3.ensure_bucket()
+        except Exception:
+            logging.getLogger("af.api").critical("the api did not start: database or storage is not ready", exc_info=True)
+            raise
         app.state.tasks = tasks or CeleryTaskSender(s.redis_url)
         app.state.agent = agent or HttpAgentClient(s)
         yield
@@ -89,13 +106,14 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     app.state.settings = s
     app.state.limiter = RateLimiter()
     errors.install(app)
-    metrics.install(app)
-
+    # the last one added is the outermost: Observe > CORS > Guard > the app
     app.add_middleware(_Guard, settings=s)
-
     app.add_middleware(CORSMiddleware, allow_origins=s.cors_origins, allow_credentials=True,
                        allow_methods=["GET", "POST", "DELETE"],
-                       allow_headers=["content-type", "idempotency-key", "x-af-csrf", "authorization"])
+                       allow_headers=["content-type", "idempotency-key", "x-af-csrf", "authorization", "last-event-id",
+                                      "x-request-id"],
+                       expose_headers=["x-request-id", "retry-after"])
+    observe.install(app)
 
     from af_api.routes import auth, corrections, health, matches, questions, reports, runs, shares, uploads
     for mod in (health, auth, matches, uploads, runs, corrections, reports, shares, questions):

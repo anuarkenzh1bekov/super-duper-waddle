@@ -1,11 +1,10 @@
-"""Unit tests for the SSE hub and signed media queries (no DB, no network)."""
+"""Unit tests for the SSE hub and failed uploads (no DB, no network)."""
 
 import asyncio
 import uuid
 from contextlib import contextmanager
 
 from af_api.routes.runs import RunEventHub
-from af_common.s3 import S3Client
 from af_common.settings import Settings
 
 
@@ -55,13 +54,6 @@ def test_hub_wakes_subscribers_with_one_query_for_all():
         hub._task.cancel()
 
     asyncio.run(scenario())
-
-
-def test_signed_media_query_targets_internal_host_and_is_short_lived():
-    s = Settings(s3_endpoint_url="http://minio:9000", s3_access_key="k", s3_secret_key="s")
-    q = S3Client(s).presign_get_query("runs/abc/proxy/a1/proxy.mp4", ttl=60)
-    assert "X-Amz-Signature=" in q and "X-Amz-Expires=60" in q
-    assert "?" not in q
 
 
 def test_failed_upload_creation_aborts_the_s3_multipart():

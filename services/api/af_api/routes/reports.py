@@ -7,6 +7,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from af_api import schemas
 from af_api.errors import ApiError
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, current_principal
@@ -28,7 +29,7 @@ def _ser(rows):
     return out
 
 
-@router.get("/summary")
+@router.get("/summary", response_model=schemas.Summary)
 def summary(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     with request.app.state.db.tx(p.scope) as conn:
         get_match_or_404(conn, p, match_id)
@@ -42,11 +43,11 @@ def summary(match_id: uuid.UUID, request: Request, p: Principal = Depends(curren
             "confidence": conf, "n_metrics": n_metrics}
 
 
-@router.get("/events")
+@router.get("/events", response_model=schemas.EventPage)
 def events(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
            type_code: str | None = None, team_side: Literal["A", "B"] | None = None,
-           period_no: int | None = None, min_confidence: float | None = Query(None, ge=0, le=1),
-           after_t_ms: int = Query(-1), after_ref: str = "", limit: int = Query(100, ge=1, le=500)):
+           period_no: int | None = Query(None, ge=1, le=100), min_confidence: float | None = Query(None, ge=0, le=1),
+           after_t_ms: int = Query(-1, ge=-1, lt=2**63), after_ref: str = "", limit: int = Query(100, ge=1, le=500)):
     where, args = ["match_id=%s", "(t_ms, event_ref) > (%s, %s)"], [after_t_ms, after_ref]
     for col, val in (("type_code", type_code), ("team_side", team_side), ("period_no", period_no)):
         if val is not None:
@@ -65,7 +66,7 @@ def events(match_id: uuid.UUID, request: Request, p: Principal = Depends(current
             if more else None}
 
 
-@router.get("/metrics")
+@router.get("/metrics", response_model=schemas.MetricList)
 def metrics(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
             name: str | None = None, scope: str | None = None):
     where, args = ["match_id=%s"], []
@@ -75,13 +76,18 @@ def metrics(match_id: uuid.UUID, request: Request, p: Principal = Depends(curren
     if scope:
         where.append("scope=%s")
         args.append(scope)
-    rows = _q(request, p, match_id, "select metric_id, name, scope, team_side, track_id, period_no, value, unit,"
-              " n_samples, ci_low, ci_high from read.metrics_effective where " + " and ".join(where) +
-              " order by name, scope, team_side, track_id", args)
-    return {"items": rows}
+    with request.app.state.db.tx(p.scope) as conn:
+        get_match_or_404(conn, p, match_id)
+        rows = conn.execute("select metric_id, name, scope, team_side, track_id, period_no, value, unit,"
+                            " n_samples, ci_low, ci_high from read.metrics_effective where " + " and ".join(where) +
+                            " order by name, scope, team_side, track_id", [match_id, *args]).fetchall()
+        pending = conn.execute("select 1 from perception.metrics_refresh f join perception.active_run a"
+                               " on a.run_id = f.run_id where a.match_id=%s and f.done_version < f.version",
+                               [match_id]).fetchone()
+    return {"items": rows, "pending_recalculation": pending is not None}
 
 
-@router.get("/clips")
+@router.get("/clips", response_model=schemas.ClipList)
 def clips(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
           kind: Literal["event", "review_moment"] | None = None, limit: int = Query(100, ge=1, le=500)):
     where, args = ["match_id=%s"], []
@@ -94,14 +100,14 @@ def clips(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_
     return {"items": rows}
 
 
-@router.get("/tracks")
+@router.get("/tracks", response_model=schemas.TrackList)
 def tracks(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     return {"items": _q(request, p, match_id, "select track_id, role, team_side, position_role,"
                         " position_role_conf, t_first_ms, t_last_ms, mean_conf from read.tracks_effective"
                         " where match_id=%s order by track_id", [])}
 
 
-@router.get("/timeline")
+@router.get("/timeline", response_model=schemas.Timeline)
 def timeline(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     phases = _q(request, p, match_id, "select t_start_ms, t_end_ms, kind, team_side from read.phases"
                 " where match_id=%s order by t_start_ms", [])
@@ -110,7 +116,7 @@ def timeline(match_id: uuid.UUID, request: Request, p: Principal = Depends(curre
     return {"phases": phases, "periods": periods}
 
 
-@router.get("/media")
+@router.get("/media", response_model=schemas.Media)
 def media(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     """Paths to the large files of the active run. The proxy serves the bytes after the access check."""
     with request.app.state.db.tx(p.scope) as conn:

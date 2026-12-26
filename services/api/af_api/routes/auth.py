@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from af_api import schemas
 from af_api.errors import ApiError
 from af_api.ratelimit import client_ip, limited
 from af_api.security import Principal, create_session, current_principal, set_session_cookie
@@ -17,7 +18,7 @@ class Login(BaseModel):
     token: str = Field(min_length=1, max_length=512)
 
 
-@router.post("/login")
+@router.post("/login", response_model=schemas.LoginOut)
 def login(body: Login, request: Request):
     s = request.app.state.settings
     limiter, key = request.app.state.limiter, f"login:{client_ip(request)}"
@@ -36,7 +37,7 @@ def login(body: Login, request: Request):
     return resp
 
 
-@router.post("/logout")
+@router.post("/logout", response_model=schemas.Ok)
 def logout(request: Request):
     s = request.app.state.settings
     sid = request.cookies.get(s.cookie_name)
@@ -48,6 +49,6 @@ def logout(request: Request):
     return resp
 
 
-@router.get("/me")
+@router.get("/me", response_model=schemas.Me)
 def me(p: Principal = Depends(current_principal)):
     return {"kind": p.kind, "match_id": str(p.match_id) if p.match_id else None}

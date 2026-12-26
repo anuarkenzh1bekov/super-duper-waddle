@@ -61,16 +61,17 @@ class RateLimiter:
 
 
 def client_ip(request: Request) -> str:
+    """Address of the visitor. Behind the proxy it is the LAST entry of X-Forwarded-For: the proxy adds that one
+    itself, while everything before it may be invented by the client to get around the limits."""
     if request.app.state.settings.trust_forwarded_for:
-        fwd = request.headers.get("x-forwarded-for", "")
+        fwd = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
         if fwd:
-            return fwd.split(",")[0].strip()
+            return fwd
     return request.client.host if request.client else "unknown"
 
 
 def limited(retry_after: float) -> ApiError:
-    e = ApiError(ErrorCode.RATE_LIMITED, {"retry_after_seconds": int(retry_after)})
-    return e
+    return ApiError(ErrorCode.RATE_LIMITED, {"retry_after_seconds": int(retry_after)})
 
 
 def enforce(request: Request, key: str, limit: int, window_s: float) -> None:

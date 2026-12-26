@@ -1,96 +1,16 @@
 """API tests on a real DB (api_rw role) and S3 (moto): end-to-end flows, IDOR, share links, uploads."""
 
-import socket
-
-import httpx
 import psycopg
 import pytest
-from fastapi.testclient import TestClient
 
-from af_api.app import create_app
-from af_common.db import Database
-from af_common.s3 import S3Client
-from af_common.settings import Settings
 from af_common.tokens import hash_token
 from af_pipeline.validate import MockProber, validate_asset
-from tests.helpers import drive, make_engine, seed_match
+from tests.api_env import anon, consent, new_match, upload_video
+from tests.helpers import drive, seed_match
 
 pytestmark = pytest.mark.db
-ADMIN = "admin-token-for-tests"
-CSRF = {"x-af-csrf": "1"}
-
-
-class Tasks:
-    def __init__(self):
-        self.validated, self.fail = [], False
-
-    def validate_video(self, asset_id):
-        if self.fail:
-            raise RuntimeError("broker down")
-        self.validated.append(asset_id)
-
-
-@pytest.fixture(scope="module")
-def s3_url():
-    moto = pytest.importorskip("moto.server")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    srv = moto.ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
-    srv.start()
-    yield f"http://127.0.0.1:{port}"
-    srv.stop()
-
-
-@pytest.fixture
-def env(pg, s3_url, tmp_path):
-    settings = Settings(database_url=pg("api_rw"), admin_token_hash=hash_token(ADMIN), cookie_secure=False,
-                        s3_endpoint_url=s3_url, s3_access_key="test", s3_secret_key="testtest",
-                        s3_bucket="af-test", frontend_url="http://front.test", max_upload_bytes=100_000)
-    S3Client(settings).ensure_bucket()
-    db = Database(settings.database_url, min_size=1, max_size=6)
-    db.open()
-    tasks = Tasks()
-    app = create_app(settings, db=db, s3=S3Client(settings), tasks=tasks)
-    eng = make_engine(pg, tmp_path)
-    with TestClient(app, base_url="http://testserver") as client:
-        client.headers.update(CSRF)
-        r = client.post("/v1/auth/login", json={"token": ADMIN})
-        assert r.status_code == 200 and "httponly" in r.headers["set-cookie"].lower()
-        yield type("Env", (), {"client": client, "app": app, "tasks": tasks, "eng": eng, "pg": pg,
-                               "settings": settings})
-    eng.db.close()
-    db.close()
-
-
-def anon(env) -> TestClient:
-    c = TestClient(env.app, base_url="http://testserver")
-    c.headers.update(CSRF)
-    return c
-
-
-def consent(scope=("filming", "processing")):
-    return {"terms_version": "v1", "scope": list(scope), "accepted_by": "Coach", "guardian_consent": True}
-
-
-def new_match(env, title="Final"):
-    r = env.client.post("/v1/matches", json={"title": title, "sport": "football", "consent": consent(),
-                        "teams": [{"side": "A", "name": "Home", "is_ours": True, "kit_color": "red"},
-                                  {"side": "B", "name": "Away"}]})
-    assert r.status_code == 201, r.text
-    return r.json()["id"]
-
-
-def upload_video(env, mid, size=2000):
-    c = env.client
-    u = c.post(f"/v1/matches/{mid}/uploads", json={"filename": "m.mp4", "size_bytes": size}).json()
-    urls = c.post(f"/v1/uploads/{u['upload_id']}/parts", json={"part_numbers": [1]}).json()["urls"]
-    put = httpx.put(urls["1"], content=b"x" * size)
-    assert put.status_code == 200, put.text
-    r = c.post(f"/v1/uploads/{u['upload_id']}/complete",
-               json={"parts": [{"part_number": 1, "etag": put.headers["etag"]}]})
-    assert r.status_code == 200, r.text
-    return u["upload_id"], r.json()["asset_id"]
+CORNERS = [{"image": [100, 100], "pitch": [0, 0]}, {"image": [1800, 120], "pitch": [10500, 0]},
+           {"image": [1850, 1000], "pitch": [10500, 6800]}, {"image": [60, 980], "pitch": [0, 6800]}]
 
 
 def test_full_flow_upload_validate_process_report(env):
@@ -188,8 +108,8 @@ def test_idempotency_key(env):
 def test_calibration_flow_through_api(env):
     c = env.client
     mid = str(seed_match(env.pg))
-    assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1, "points": [
-        {"image": [0, 0], "pitch": [0, 0]}] * 4}).json()["code"] == "no_input_expected"
+    assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1, "points": CORNERS}
+                  ).json()["code"] == "no_input_expected"
     assert c.post(f"/v1/matches/{mid}/runs", json={"overrides": {"bogus": 1}}).status_code == 422
     rid = c.post(f"/v1/matches/{mid}/runs", json={"overrides": {"mock": {"calibration": "needs_input"}}},
                  headers={"idempotency-key": "r1"}).json()["run_id"]
@@ -201,8 +121,7 @@ def test_calibration_flow_through_api(env):
     assert next(s for s in run["stages"] if s["stage"] == "calibrate")["needs_input"]["kind"] == "calibration"
     assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1, "points": [
         {"image": [0, 0], "pitch": [0, 0]}] * 3}).status_code == 422  # fewer than 4 points
-    pts = [{"image": [i, i], "pitch": [i * 100, i * 50]} for i in range(4)]
-    assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1000, "points": pts}).json()["resumed_runs"] == [rid]
+    assert c.post(f"/v1/matches/{mid}/calibration", json={"t_ms": 1000, "points": CORNERS}).json()["resumed_runs"] == [rid]
     assert drive(env.eng, rid) == "succeeded"
     assert c.post(f"/v1/runs/{rid}/cancel").json()["code"] == "conflict"
     r2 = c.post(f"/v1/matches/{mid}/runs", json={}).json()["run_id"]
@@ -256,7 +175,7 @@ def test_share_link_lifecycle_and_idor_matrix(env):
     # media access check for Caddy
     fwd = lambda m: {"x-forwarded-uri": f"/media/matches/{m}/video/x.bin"}  # noqa: E731
     ok = guest.get("/internal/media-auth", headers=fwd(m1))
-    assert ok.status_code == 200 and "X-Amz-Signature=" in ok.headers["x-af-signed-query"]
+    assert ok.status_code == 200 and "Signature=" in ok.headers["x-af-authorization"]
     enc = {"x-forwarded-uri": f"/media/matches/{m1}/%2e%2e/{m2}/x"}
     assert guest.get("/internal/media-auth", headers=enc).status_code == 403
     assert guest.get("/internal/media-auth", headers=fwd(m2)).status_code == 403

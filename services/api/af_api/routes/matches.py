@@ -6,8 +6,10 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
+from af_api import schemas
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
 from af_api.security import Principal, admin_only, current_principal
@@ -30,6 +32,7 @@ class ConsentIn(BaseModel):
     terms_version: str = Field(min_length=1, max_length=50)
     scope: list[Literal["filming", "processing", "training"]] = Field(min_length=1)
     accepted_by: str = Field(min_length=1, max_length=200)
+    has_minors: bool = False  # players under 18: the consent of their guardians is required
     guardian_consent: bool = False
     note: str | None = Field(default=None, max_length=500)
 
@@ -47,6 +50,17 @@ class MatchIn(BaseModel):
         if len(set(sides)) != len(sides) or sum(t.is_ours for t in self.teams) > 1:
             raise ValueError("duplicate side or more than one own team")
         return self
+
+
+def _add_consent(conn, match_id: uuid.UUID, c: ConsentIn) -> None:
+    conn.execute("insert into core.consent_record (match_id, terms_version, scope, accepted_by,"
+                 " guardian_consent, has_minors, note) values (%s,%s,%s,%s,%s,%s,%s)",
+                 [match_id, c.terms_version, c.scope, c.accepted_by, c.guardian_consent, c.has_minors, c.note])
+
+
+def _check_guardian(c: ConsentIn) -> None:
+    if c.has_minors and not c.guardian_consent:
+        raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "guardian"})
 
 
 def get_match_or_404(conn, p: Principal, match_id: uuid.UUID):
@@ -71,10 +85,11 @@ def _cursor_dec(c: str):
         raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
 
 
-@router.post("/matches", status_code=201)
+@router.post("/matches", status_code=201, response_model=schemas.MatchCreated)
 def create_match(body: MatchIn, request: Request, p: Principal = Depends(admin_only)):
     if "filming" not in body.consent.scope:
         raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "filming"})
+    _check_guardian(body.consent)
     sport = get_sport(body.sport)
 
     def do():
@@ -87,21 +102,31 @@ def create_match(body: MatchIn, request: Request, p: Principal = Depends(admin_o
             conn.execute("insert into core.match_team (match_id, side, name, is_ours, kit_color, gk_kit_color)"
                          " values (%s,%s,%s,%s,%s,%s)",
                          [mid, t.side, t.name, t.is_ours, t.kit_color, t.gk_kit_color])
-        c = body.consent
-        conn.execute("insert into core.consent_record (match_id, terms_version, scope, accepted_by,"
-                     " guardian_consent, note) values (%s,%s,%s,%s,%s,%s)",
-                     [mid, c.terms_version, c.scope, c.accepted_by, c.guardian_consent, c.note])
+        _add_consent(conn, mid, body.consent)
         conn.execute("insert into core.audit_log (actor, action, match_id) values (%s,'match.create',%s)",
                      [p.subject, mid])
         return 201, {"id": str(mid)}
 
     with request.app.state.db.tx() as conn:
         status, resp = run_idempotent(request, conn, p, "POST /matches", body.model_dump(mode="json"), do)
-    from fastapi.responses import JSONResponse
     return JSONResponse(resp, status_code=status)
 
 
-@router.get("/matches")
+@router.post("/matches/{match_id}/consent", status_code=201, response_model=schemas.ConsentOut)
+def add_consent(match_id: uuid.UUID, body: ConsentIn, request: Request, p: Principal = Depends(admin_only)):
+    """Record a later consent, for example for processing. Earlier records stay as history."""
+    _check_guardian(body)
+    with request.app.state.db.tx() as conn:
+        get_match_or_404(conn, p, match_id)
+        _add_consent(conn, match_id, body)
+        conn.execute("insert into core.audit_log (actor, action, match_id) values (%s,'consent.add',%s)",
+                     [p.subject, match_id])
+        scopes = conn.execute("select distinct unnest(scope) as s from core.consent_record where match_id=%s order by 1",
+                              [match_id]).fetchall()
+    return {"scope": [r["s"] for r in scopes]}
+
+
+@router.get("/matches", response_model=schemas.MatchPage)
 def list_matches(request: Request, p: Principal = Depends(current_principal),
                  limit: int = Query(20, ge=1, le=100), cursor: str | None = None):
     with request.app.state.db.tx(p.scope) as conn:
@@ -124,7 +149,7 @@ def list_matches(request: Request, p: Principal = Depends(current_principal),
             "next_cursor": _cursor_enc(rows[-1]["created_at"], rows[-1]["id"]) if more else None}
 
 
-@router.get("/matches/{match_id}")
+@router.get("/matches/{match_id}", response_model=schemas.MatchOut)
 def get_match(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     with request.app.state.db.tx(p.scope) as conn:
         m = get_match_or_404(conn, p, match_id)
@@ -143,7 +168,7 @@ def get_match(match_id: uuid.UUID, request: Request, p: Principal = Depends(curr
     }
 
 
-@router.delete("/matches/{match_id}", status_code=202)
+@router.delete("/matches/{match_id}", status_code=202, response_model=schemas.Status)
 def delete_match(match_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
         conn.execute("select core.delete_match(%s, %s)", [match_id, p.subject])

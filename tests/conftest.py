@@ -9,6 +9,7 @@ import uuid
 
 import pytest
 
+pytest_plugins = ["tests.api_env"]
 PG_ADMIN_DSN = os.environ.get("AF_TEST_PG_DSN")
 ROLE_PASSWORD = "test-pw"
 

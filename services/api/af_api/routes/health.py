@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Request
 
 from af_api.errors import problem
@@ -17,6 +19,7 @@ def healthz():
 def readyz(request: Request):
     try:
         request.app.state.db.check()
-    except Exception:  # noqa: BLE001
-        return problem(ErrorCode.INTERNAL, 503)
+    except Exception:  # noqa: BLE001 - any reason means "not ready"
+        logging.getLogger("af.api").warning("not ready: the database does not answer", exc_info=True)
+        return problem(ErrorCode.SERVICE_UNAVAILABLE, 503)
     return {"status": "ready"}

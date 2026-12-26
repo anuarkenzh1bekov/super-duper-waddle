@@ -30,5 +30,12 @@ class HttpAgentClient:
                            headers={"x-service-token": self.token}, timeout=self.timeout)
             r.raise_for_status()
             return r.json()["hypothesis_id"]
-        except (httpx.HTTPError, KeyError, ValueError) as e:
-            raise AgentUnavailable(type(e).__name__) from e
+        except httpx.HTTPStatusError as e:
+            code = e.response.status_code
+            why = {401: "it does not accept AF_AGENT_SERVICE_TOKEN (compare its sha256 with AF_AGENT_SERVICE_TOKEN_HASH)",
+                   503: "it is not configured or overloaded"}.get(code, "see its log")
+            raise AgentUnavailable(f"the agent answered {code}: {why}") from e
+        except httpx.HTTPError as e:
+            raise AgentUnavailable("the agent does not answer") from e
+        except (KeyError, ValueError) as e:
+            raise AgentUnavailable("the agent sent an answer in an unknown format") from e

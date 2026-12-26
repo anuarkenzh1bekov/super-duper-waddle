@@ -1,0 +1,165 @@
+"""Errors, limits, request logs and metrics of the api without a database."""
+
+import json
+import logging
+from contextlib import contextmanager
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+from af_api.app import create_app
+from af_api.ratelimit import client_ip
+from af_common.jsonlog import JsonFormatter
+from af_common.settings import Settings
+from af_common.tokens import hash_token
+
+ADMIN = "admin-token-for-tests"
+AUTH = {"authorization": f"Bearer {ADMIN}"}
+ORIGIN = "http://front.test"
+
+
+class BrokenDb:
+    def __init__(self, exc):
+        self.exc = exc
+
+    @contextmanager
+    def tx(self, scope=None):
+        raise self.exc
+        yield
+
+    def check(self):
+        raise self.exc
+
+
+def client(exc=None, **kw):
+    app = create_app(Settings(admin_token_hash=hash_token(ADMIN), cookie_secure=False, cors_origins=[ORIGIN], **kw))
+    app.state.db = BrokenDb(exc or RuntimeError("boom in the database layer"))
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def records(caplog, logger="af.api"):
+    return [json.loads(JsonFormatter().format(r)) for r in caplog.records if r.name == logger]
+
+
+@pytest.fixture(autouse=True)
+def _level(caplog):
+    caplog.set_level(logging.INFO)
+
+
+def assert_common_headers(r):
+    assert r.headers["x-content-type-options"] == "nosniff" and r.headers["x-frame-options"] == "DENY"
+    assert r.headers["access-control-allow-origin"] == ORIGIN and r.headers["x-request-id"]
+
+
+def test_unexpected_error_is_answered_logged_and_counted(caplog):
+    c = client()
+    r = c.get("/v1/matches", headers={**AUTH, "origin": ORIGIN})
+    assert r.status_code == 500 and r.json()["code"] == "internal_error" and "boom" not in r.text
+    assert_common_headers(r)
+    failure = next(x for x in records(caplog) if "error" in x)
+    assert failure["error"]["message"] == "boom in the database layer"
+    assert failure["request_id"] == r.headers["x-request-id"] and "/v1/matches" in failure["msg"]
+    assert any("in list_matches" in line for line in failure["error"]["trace"])
+    assert 'af_api_requests_total{method="GET",route="/v1/matches",status="500"} 1.0' in c.get("/metrics").text
+
+
+@pytest.mark.parametrize("exc", [psycopg.OperationalError("connection refused"),
+                                 psycopg.errors.QueryCanceled("statement timeout")])
+def test_unavailable_database_is_503_and_not_an_internal_error(caplog, exc):
+    r = client(exc).get("/v1/matches", headers=AUTH)
+    assert r.status_code == 503 and r.json()["code"] == "service_unavailable" and "retry-after" in r.headers
+    assert any("hint" in x.get("error", {}) for x in records(caplog))
+
+
+def test_readiness_says_why(caplog):
+    assert client(psycopg.OperationalError("connection refused")).get("/readyz").status_code == 503
+    assert any(x.get("error", {}).get("message") == "connection refused" for x in records(caplog))
+
+
+def test_request_log_has_the_reason_and_no_token(caplog):
+    c = client()
+    c.get("/v1/shared/very-secret-token", headers={"x-request-id": "front-12345678"})
+    c.post("/v1/auth/login", json={}, headers={"x-af-csrf": "1"})
+    c.post("/v1/auth/login", json={"token": "x"})
+    recs = records(caplog, "af.access")
+    assert not [r for r in caplog.records if r.name.startswith("af.") and "very-secret-token" in r.getMessage()]
+    assert "very-secret-token" not in json.dumps(recs + records(caplog))
+    assert recs[0]["request_id"] == "front-12345678" and recs[0]["status"] == 500
+    assert recs[1]["error_code"] == "validation_error" and recs[1]["problems"] == ["body.token: missing"]
+    assert recs[2]["error_code"] == "csrf_failed" and {"method", "path", "ms", "client"} <= set(recs[2])
+
+
+def test_probes_are_not_logged_when_fine(caplog):
+    c = client()
+    c.get("/healthz")
+    c.get("/metrics")
+    assert records(caplog, "af.access") == []
+
+
+def test_unsafe_request_id_is_replaced():
+    r = client().get("/healthz", headers={"x-request-id": "a b\tc<script>"})
+    assert "script" not in r.headers["x-request-id"] and len(r.headers["x-request-id"]) >= 16
+
+
+def test_refused_by_the_limit_is_counted_and_has_all_headers():
+    c = client(rate_limit_ip_per_minute=1)
+    c.get("/v1/auth/me", headers=AUTH)
+    r = c.get("/v1/auth/me", headers={**AUTH, "origin": ORIGIN})
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    assert_common_headers(r)
+    assert 'route="(refused)",status="429"} 1.0' in c.get("/metrics").text
+
+
+def test_unknown_methods_and_paths_do_not_create_new_metric_labels():
+    c = client()
+    for i in range(3):
+        c.request(f"X{i}", f"/nope/{i}", headers={"x-af-csrf": "1"})
+    body = c.get("/metrics").text
+    assert 'method="other",route="(unmatched)"' in body and "nope" not in body and 'method="X' not in body
+
+
+# ------------------------------------------------------------------ addresses behind the proxy
+def test_the_address_added_by_the_proxy_is_used():
+    class Req:
+        def __init__(self, xff, trust):
+            self.headers = {"x-forwarded-for": xff} if xff else {}
+            self.client = type("C", (), {"host": "10.0.0.1"})()
+            st = type("S", (), {"settings": Settings(trust_forwarded_for=trust)})()
+            self.app = type("A", (), {"state": st})()
+
+    assert client_ip(Req("6.6.6.6, 203.0.113.7", True)) == "203.0.113.7"  # the first one is sent by the client
+    assert client_ip(Req("203.0.113.7", True)) == "203.0.113.7"
+    assert client_ip(Req("203.0.113.7", False)) == "10.0.0.1"
+    assert client_ip(Req("", True)) == "10.0.0.1"
+
+
+def test_bad_logins_of_one_address_do_not_block_another():
+    c = client(trust_forwarded_for=True)
+    h = {"x-af-csrf": "1"}
+    codes = [c.post("/v1/auth/login", json={"token": "bad"}, headers={**h, "x-forwarded-for": "198.51.100.1"}).status_code
+             for _ in range(11)]
+    assert codes[-1] == 429
+    r = c.post("/v1/auth/login", json={"token": "bad"}, headers={**h, "x-forwarded-for": "198.51.100.2"})
+    assert r.status_code == 401
+
+
+def test_video_ranges_have_their_own_limit():
+    c = client(rate_limit_ip_per_minute=2, rate_limit_media_per_minute=5)
+    assert [c.get("/internal/media-auth").status_code for _ in range(6)] == [401] * 5 + [429]
+    assert c.get("/v1/auth/me").status_code == 401  # the ordinary limit was not used up
+
+
+# ------------------------------------------------------------------ contract
+def test_every_operation_declares_its_response():
+    spec = client().get("/v1/openapi.json").json()
+    untyped = []
+    for path, ops in spec["paths"].items():
+        for method, op in ops.items():
+            if not path.startswith("/v1") or path in ("/v1/shared/{token}", "/v1/runs/{run_id}/events"):
+                continue  # a redirect and an event stream
+            ok = next(v for k, v in op["responses"].items() if k.startswith("2"))
+            schema = ok.get("content", {}).get("application/json", {}).get("schema") or {}
+            if "$ref" not in schema:
+                untyped.append(f"{method} {path}")
+    assert untyped == []

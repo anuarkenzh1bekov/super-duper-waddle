@@ -7,6 +7,7 @@ import uuid
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
+from af_api import schemas
 from af_api.agent_client import AgentUnavailable
 from af_api.errors import ApiError
 from af_api.ratelimit import question_limit
@@ -21,7 +22,7 @@ class QuestionIn(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
 
 
-@router.post("/matches/{match_id}/questions", status_code=202)
+@router.post("/matches/{match_id}/questions", status_code=202, response_model=schemas.QuestionAccepted)
 def ask(match_id: uuid.UUID, body: QuestionIn, request: Request, p: Principal = Depends(admin_only),
         _limit: None = Depends(question_limit)):
     with request.app.state.db.tx(p.scope) as conn:
@@ -37,10 +38,10 @@ def ask(match_id: uuid.UUID, body: QuestionIn, request: Request, p: Principal = 
 
 
 _COLS = ("id, match_id, question, status, kind, verdict, reason, answer_text, text_source, answer_status,"
-         " assumptions, error, llm_calls, created_at, finished_at")
+         " assumptions, warnings, error, llm_calls, created_at, finished_at")
 
 
-@router.get("/hypotheses/{hypothesis_id}")
+@router.get("/hypotheses/{hypothesis_id}", response_model=schemas.HypothesisOut)
 def get_hypothesis(hypothesis_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
         row = conn.execute(f"select {_COLS}, results from agent.hypothesis where id=%s", [hypothesis_id]).fetchone()
@@ -49,7 +50,7 @@ def get_hypothesis(hypothesis_id: uuid.UUID, request: Request, p: Principal = De
     return {**row, "id": str(row["id"]), "match_id": str(row["match_id"])}
 
 
-@router.get("/matches/{match_id}/hypotheses")
+@router.get("/matches/{match_id}/hypotheses", response_model=schemas.HypothesisList)
 def list_hypotheses(match_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx(p.scope) as conn:
         get_match_or_404(conn, p, match_id)
