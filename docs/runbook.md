@@ -26,7 +26,7 @@ Revoke the links of one match: add `and match_id = '<match uuid>'` and `delete .
 ## Rotate the LLM key
 
 1. Create a new key in the provider console and revoke the old one there.
-2. Set `AF_ANTHROPIC_API_KEY` in `.env`, then `docker compose up -d agent`.
+2. Set `AF_LLM_API_KEY` in `.env`, then `docker compose up -d agent`.
 3. The key exists only in the agent container. It is never logged, so there is nothing else to clean.
 
 ## Rotate the api-to-agent service token
@@ -41,6 +41,12 @@ alter role api_rw password '<new>';   -- likewise pipeline_rw, agent_ro, eval_rw
 ```
 Update the matching `AF_DB_PASSWORD_*` in `.env`, then `docker compose up -d api scheduler worker-cpu worker-gpu agent`.
 Re-running `migrate` also resets passwords from the environment.
+
+## Rotate a storage key
+
+`docker compose run --rm --no-deps --entrypoint sh minio-init -c 'export MC_CONFIG_DIR=/tmp/mc; mc alias set l http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc admin user remove l "$API_ACCESS_KEY"'`,
+then put new values into `AF_S3_API_ACCESS_KEY` and `AF_S3_API_SECRET_KEY` and run `docker compose up -d`. For the pipeline
+use `PIPELINE_ACCESS_KEY` and `AF_S3_PIPELINE_*`.
 
 ## Restore the database from a backup
 
@@ -63,8 +69,9 @@ where r.status in ('pending','running','waiting_for_input')
 order by r.created_at desc, s.stage;
 ```
 * `running` with an old `heartbeat_at`: the watchdog requeues it within a minute. If it does not, check that `scheduler` is up.
-* `queued` for minutes: the broker lost the message. The watchdog returns it to `pending` after `AF_QUEUED_TIMEOUT_SECONDS`.
+* `queued` for minutes: either the worker of this queue is busy with other stages, or the broker lost the message. The watchdog tells the two apart and sends a lost message again after `AF_QUEUED_TIMEOUT_SECONDS`.
 * `waiting_for_input`: the coach has to submit calibration (`POST /v1/matches/{id}/calibration`).
+* `pending` with a time in `retry_at`: the last attempt failed and the next one starts then.
 * `failed` after three attempts: read `error`, fix the cause, then start a new run. Finished stages are reused from the cache.
 * Cancel a run: `select perception.cancel_run('<run uuid>');`
 
@@ -82,8 +89,17 @@ Rows stay `pending` while the scheduler retries (up to 10 attempts), then become
 
 * Throttled logins and requests show up as `429` in `af_api_requests_total{status="429"}`.
 * Audit trail of admin actions: `select * from core.audit_log order by at desc limit 100;`
+## Questions are not answered
+
+`docker compose exec agent python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8100/healthz').read())"`
+tells whether a model is configured. A failed question keeps its reason in `error` (`select error from agent.hypothesis where id = '<uuid>'`):
+`bad_key`, `unknown_model`, `rate_limited`, `timeout`, `unreachable`, `cut_off` (raise `AF_LLM_MAX_TOKENS`), `refused`,
+`deadline`. The log of the agent has the explanation of the provider; find it by `hypothesis_id`.
+
+## Lock the login
+
 * To lock the admin login completely, set `AF_ADMIN_TOKEN_HASH` to an empty value and restart `api`.
-* Rate limits are per api process. They are configured with the `AF_RATE_LIMIT_*` variables.
+* Rate limits are per api process. They are settings `AF_RATE_LIMIT_*`; add them to `environment` of `api` in `docker-compose.yml`.
 
 ## Metrics
 

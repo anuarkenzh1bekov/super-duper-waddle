@@ -38,3 +38,27 @@ jobs:
       - name: Report failures as annotations
         if: failure()
         run: python scripts/ci_annotations.py junit.xml
+
+  stack:
+    # the image has only the declared dependencies, and only here do Caddy, MinIO, Redis and Postgres work together
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Start the stack
+        run: |
+          python scripts/make_env.py | tail -1 > "$RUNNER_TEMP/token"
+          echo "::add-mask::$(cat "$RUNNER_TEMP/token")"
+          docker compose up --build -d --wait --wait-timeout 180 api caddy scheduler worker-cpu worker-gpu agent
+      - name: Walk through the product
+        run: |
+          pip install -c constraints.txt httpx
+          docker run --rm --user 0 -v "$RUNNER_TEMP:/out" actionflow-app ffmpeg -loglevel error -y -f lavfi \
+            -i testsrc2=size=1280x720:rate=25 -t 65 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /out/match.mp4
+          AF_ADMIN_TOKEN="$(cat "$RUNNER_TEMP/token")" python scripts/smoke.py --video "$RUNNER_TEMP/match.mp4"
+      - name: Logs of the stack
+        if: failure()
+        run: docker compose ps -a && docker compose logs --tail 200

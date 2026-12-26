@@ -56,7 +56,7 @@ ActionFlow turns single-camera match video into a game review and answers coach 
 
 ## Agent
 - LLM: classify the question type → structured plan (validated by schema) → tool calls → template-based formulation.
-- Tools (read-only, typed, no SQL): `describe_data`, `aggregate`, `list_events`, `followed_by`, `compare_cohorts`, `get_metric`, `state_at_events`, `to_clips` (details in section "Agent tools").
+- Tools (read-only, typed, no SQL): `describe_data`, `aggregate`, `list_events`, `rate`, `compare_cohorts`, `get_metric`, `state_at_events`, `to_clips` (details in section "Agent tools").
 - Numbers in the answer are filled in by code from tool results (`result_id`); the LLM does not write numbers.
 - The verdict follows rules: few episodes give "insufficient data"; a difference from the baseline plus a confidence interval gives "confirmed" or "not confirmed"; many low-confidence events add a caveat. Thresholds are configurable.
 - Named zones and the glossary come from the sport plugin; questions about a player go through the track selected in the UI; conditional role from average position.
