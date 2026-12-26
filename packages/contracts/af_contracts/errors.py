@@ -22,6 +22,7 @@ class ErrorCode(StrEnum):
     NO_INPUT_EXPECTED = "no_input_expected"
     LINK_INVALID = "share_link_invalid"
     AGENT_UNAVAILABLE = "agent_unavailable"
+    SERVICE_UNAVAILABLE = "service_unavailable"
     INTERNAL = "internal_error"
 
 

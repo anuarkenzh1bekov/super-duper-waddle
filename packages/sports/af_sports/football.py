@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from af_sports.base import EventTypeDef, MetricDef, SportManifest, ZoneDef
+from af_sports.base import EventShare, EventTypeDef, MetricDef, SportManifest, ZoneDef
 
 FOOTBALL = SportManifest(
     code="football",
@@ -36,7 +36,8 @@ FOOTBALL = SportManifest(
     ),
     metrics=(
         MetricDef("possession_share", unit="%", scopes=("team", "period"), min_effect=5.0),
-        MetricDef("pass_accuracy", unit="%", scopes=("team", "period"), min_effect=5.0),
+        MetricDef("pass_accuracy", unit="%", scopes=("team", "period"), min_effect=5.0,
+                  share=EventShare("pass", outcome="success")),
         MetricDef("compactness_hull_m2", unit="m2", scopes=("team", "period"), min_effect=100.0),
         MetricDef("distance_m", unit="m", scopes=("player_track",), min_effect=300.0),
     ),

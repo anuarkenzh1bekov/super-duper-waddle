@@ -54,3 +54,6 @@ def sync_registry(conn: psycopg.Connection) -> None:
                 "polygon = excluded.polygon, relative_to_attack = excluded.relative_to_attack",
                 [s.code, z.code, Jsonb(z.polygon()), z.relative_to_attack],
             )
+        # a zone removed from the plugin must not stay selectable (events and metrics may still refer to old codes)
+        conn.execute("delete from perception.sport_zone where sport=%s and not (code = any(%s))",
+                     [s.code, [z.code for z in s.zones]])

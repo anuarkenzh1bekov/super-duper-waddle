@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from af_common.hashing import stable_hash
 from af_common.ids import new_id
-from af_contracts import STAGES, queue_of
+from af_contracts import STAGES, RunOverrides, queue_of
 
 # SQLSTATE of the gate functions -> API error code (see the comment in 0004_functions_grants.sql)
 GATE_ERRORS = {
@@ -23,6 +23,7 @@ GATE_ERRORS = {
     "AF003": "conflict",
     "AF004": "run_not_activatable",
     "AF005": "validation_error",
+    "AF006": "consent_required",
 }
 
 
@@ -53,7 +54,8 @@ def create_run(
     pipeline_version: str | None = None,
     max_active: int = 3,
 ) -> uuid.UUID:
-    config = dict(overrides or {})
+    # refused here, before the run exists: a bad value inside the pipeline would only surface as a stuck run
+    config = RunOverrides.model_validate(overrides or {}).model_dump(exclude_unset=True)
     config["source"] = source_fingerprint(conn, match_id)
     run_id = new_id()
     conn.execute(

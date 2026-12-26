@@ -19,6 +19,3 @@ def new_id() -> uuid.UUID:
     value = (ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
     return uuid.UUID(int=value)
 
-
-def new_id_str() -> str:
-    return str(new_id())

@@ -5,6 +5,7 @@ by the entrypoint)."""
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +13,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AF_", extra="ignore")
+
+    # --- logs ---
+    log_level: str = "INFO"  # DEBUG also prints full tracebacks
+    log_format: Literal["json", "text"] = "json"  # text is easier to read in `docker compose logs`
 
     # --- DB: each service has its own DSN with its own role ---
     database_url: str = "postgresql://api_rw@127.0.0.1:5432/actionflow"
@@ -55,9 +60,13 @@ class Settings(BaseSettings):
     heartbeat_timeout_seconds: float = 60.0
     queued_timeout_seconds: float = 180.0
     stage_max_attempts: int = 3
+    stage_retry_base_seconds: float = 5.0  # pause before a retry: base, base*4, ...; 0 = retry at once
+    stage_timeout_seconds: float = 2 * 3600.0  # a stage attempt running longer is stopped and counts as a failure
     max_active_runs_per_match: int = 3
     artifact_root: str = "s3"  # "s3" or a path to a local folder (for development and tests)
     mock_stages: bool = True  # no models yet: placeholder stages
+    video_probe: Literal["ffprobe", "mock"] = "ffprobe"  # "mock" accepts any file as a normal 1080p video
+    allow_failure_injection: bool = False  # lets the api accept overrides.mock.fail (tests and demos only)
 
     pipeline_version: str = "dev"
     pipeline_metrics_port: int = 9101  # scheduler exposes Prometheus metrics here; 0 disables
@@ -65,17 +74,26 @@ class Settings(BaseSettings):
     # --- rate limits (in memory, per api process) ---
     rate_limit_enabled: bool = True
     rate_limit_ip_per_minute: int = 600
+    rate_limit_media_per_minute: int = 3000  # access checks for video ranges and viewer chunks
     rate_limit_login_failures_per_10min: int = 10
     rate_limit_questions_per_minute: int = 10
     rate_limit_questions_per_day: int = 100
     rate_limit_uploads_per_hour: int = 10
-    trust_forwarded_for: bool = False  # true only behind a proxy that sets X-Forwarded-For (Caddy does)
+    # true only behind a proxy that sets X-Forwarded-For itself (Caddy does): the address it appended is used
+    trust_forwarded_for: bool = False
 
     # --- agent ---
-    anthropic_api_key: SecretStr = SecretStr("")  # lives only in the agent container, never logged
-    agent_llm_model: str = "claude-sonnet-5-5"
-    agent_llm_max_tokens: int = 1024
-    agent_llm_timeout_seconds: float = 30.0
+    # The vendor is a setting. Empty = pick "anthropic" when its key is set, otherwise the agent answers "unavailable".
+    llm_provider: Literal["", "none", "anthropic", "openai_compatible"] = ""
+    llm_model: str = ""  # empty = the default of the provider
+    llm_api_key: SecretStr = SecretStr("")  # lives only in the agent container, never logged
+    llm_base_url: str = ""  # required for openai_compatible, e.g. http://ollama:11434/v1
+    llm_max_tokens: int = 16_000  # includes the hidden reasoning of models that think before they answer
+    llm_timeout_seconds: float = 60.0
+    # how long Claude thinks before it answers; "" = do not send it (older models do not accept the parameter)
+    llm_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "medium"
+    anthropic_api_key: SecretStr = SecretStr("")  # older name of llm_api_key for the anthropic provider
+    agent_deadline_seconds: float = 120.0  # no new model call is started after this; the answer falls back to a template
     agent_service_token_hash: str = ""  # sha256 hex of the token the api sends to the agent
     agent_service_token: SecretStr = SecretStr("")  # the token itself, used by the api when calling the agent
     agent_url: str = "http://agent:8100"

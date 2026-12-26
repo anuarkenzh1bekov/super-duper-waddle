@@ -7,10 +7,19 @@ import logging
 from typing import Any
 
 import boto3
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 from botocore.config import Config
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 from af_common.settings import Settings
+
+log = logging.getLogger("af.s3")
+
+
+class StorageError(Exception):
+    """The store answered, but did not do what was asked."""
 
 
 class S3Client:
@@ -35,6 +44,9 @@ class S3Client:
             **common,
         )
         self.presign_ttl = settings.presign_ttl_seconds
+        self._region = settings.s3_region
+        self._endpoint = (settings.s3_endpoint_url or "").rstrip("/")
+        self._creds = Credentials(settings.s3_access_key, settings.s3_secret_key)
 
     # --- bucket ---
     def ensure_bucket(self) -> None:
@@ -53,7 +65,7 @@ class S3Client:
                     "ID": "abort-incomplete-multipart", "Status": "Enabled", "Filter": {"Prefix": ""},
                     "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": days}}]})
         except ClientError:  # a store without lifecycle support must not stop the service from starting
-            logging.getLogger("af.s3").warning("could not set the multipart lifecycle rule", exc_info=True)
+            log.warning("could not set the rule that removes abandoned uploads", exc_info=True)
 
     # --- multipart ---
     def create_multipart(self, key: str, content_type: str = "application/octet-stream") -> str:
@@ -101,8 +113,9 @@ class S3Client:
     def abort_multipart(self, key: str, upload_id: str) -> None:
         try:
             self._c.abort_multipart_upload(Bucket=self.bucket, Key=key, UploadId=upload_id)
-        except ClientError:
-            pass
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "NoSuchUpload":  # already gone is what was asked for
+                raise
 
     # --- objects ---
     def head(self, key: str) -> dict[str, Any] | None:
@@ -117,12 +130,18 @@ class S3Client:
     def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         self._c.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
 
+    def put_file(self, key: str, path: str, content_type: str = "application/octet-stream") -> None:
+        """Upload a file from disk in parts, without reading it into memory."""
+        self._c.upload_file(path, self.bucket, key, ExtraArgs={"ContentType": content_type})
+
+    def get_file(self, key: str, path: str) -> None:
+        self._c.download_file(self.bucket, key, path)
+
+    def delete(self, key: str) -> None:
+        self._c.delete_object(Bucket=self.bucket, Key=key)
+
     def get_bytes(self, key: str) -> bytes:
         return self._c.get_object(Bucket=self.bucket, Key=key)["Body"].read()
-
-    def get_range(self, key: str, start: int, end: int) -> bytes:
-        r = self._c.get_object(Bucket=self.bucket, Key=key, Range=f"bytes={start}-{end}")
-        return r["Body"].read()
 
     def presign_get(self, key: str, ttl: int | None = None) -> str:
         return self._presign.generate_presigned_url(
@@ -131,13 +150,18 @@ class S3Client:
             ExpiresIn=ttl or self.presign_ttl,
         )
 
-    def presign_get_query(self, key: str, ttl: int = 60) -> str:
-        """Query string of a short-lived signed GET for the INTERNAL endpoint (Host = the MinIO address).
+    def sign_media_headers(self, key: str, method: str = "GET") -> dict[str, str]:
+        """Signed headers for ONE object, method and moment, for the INTERNAL endpoint (Host = the MinIO address).
 
-        The proxy appends it to the request it forwards to MinIO, so the bucket can stay private."""
-        url = self._c.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=ttl)
-        return url.split("?", 1)[1]
+        The proxy adds them to the request it forwards to MinIO, so the bucket stays private. They go in headers and not
+        in the query because Caddy escapes a placeholder put into a query string, which breaks the signature."""
+        if method not in ("GET", "HEAD"):
+            raise ValueError("only GET and HEAD can be signed for media")
+        payload = "UNSIGNED-PAYLOAD"
+        req = AWSRequest(method=method, url=f"{self._endpoint}/{self.bucket}/{key}",
+                         headers={"X-Amz-Content-SHA256": payload})
+        SigV4Auth(self._creds, "s3", self._region).add_auth(req)
+        return {k: req.headers[k] for k in ("Authorization", "X-Amz-Date", "X-Amz-Content-SHA256")}
 
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
@@ -159,7 +183,12 @@ class S3Client:
         keys = self.list_keys(prefix)
         for i in range(0, len(keys), 1000):
             batch = keys[i : i + 1000]
-            self._c.delete_objects(
+            r = self._c.delete_objects(
                 Bucket=self.bucket, Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True}
             )
+            errors = r.get("Errors") or []
+            if errors:  # the call itself succeeds even when single objects were not deleted
+                first = errors[0]
+                raise StorageError(f"{len(errors)} of {len(batch)} objects under {prefix} were not deleted; "
+                                   f"first: {first.get('Key')}: {first.get('Code')} {first.get('Message', '')}")
         return len(keys)

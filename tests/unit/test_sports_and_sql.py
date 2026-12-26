@@ -19,17 +19,18 @@ def test_manifests_are_consistent():
 def test_migrations_parse_with_postgres_parser():
     pglast = pytest.importorskip("pglast")
     files = sorted(Path(__file__).parents[2].joinpath("infra/migrations/versions").glob("*.sql"))
-    assert [f.name[:4] for f in files] == ["0001", "0002", "0003", "0004", "0005"]
+    assert [f.name[:4] for f in files] == ["0001", "0002", "0003", "0004", "0005", "0006"]
     for f in files:
         assert pglast.parse_sql(f.read_text())
 
 
 def test_security_definer_functions_pin_search_path():
-    text = Path(__file__).parents[2].joinpath("infra/migrations/versions/0004_functions_grants.sql").read_text()
-    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
-    n_def = text.lower().count("security definer")
-    assert n_def == 6
-    assert text.count("set search_path = pg_catalog, pg_temp") >= n_def
+    for name, expected in (("0004_functions_grants", 6), ("0006_hardening", 7)):
+        text = Path(__file__).parents[2].joinpath(f"infra/migrations/versions/{name}.sql").read_text()
+        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        n_def = text.lower().count("security definer")
+        assert n_def == expected
+        assert text.count("set search_path = pg_catalog, pg_temp") >= n_def
 
 
 def test_view_filter_functions_are_executable_by_reader_roles():

@@ -2,6 +2,7 @@
 
 from af_contracts.errors import ErrorCode, RejectCode, WarningCode
 from af_contracts.limits import MAX_QUESTION_CHARS
+from af_contracts.overrides import RunOverrides
 from af_contracts.runevents import TERMINAL_KINDS, RunEventKind
 from af_contracts.stages import (
     FINAL_STAGE,
@@ -37,6 +38,7 @@ __all__ = [
     "RejectCode",
     "WarningCode",
     "RunEventKind",
+    "RunOverrides",
     "TERMINAL_KINDS",
     "FINAL_STAGE",
     "STAGE_DEFS",
