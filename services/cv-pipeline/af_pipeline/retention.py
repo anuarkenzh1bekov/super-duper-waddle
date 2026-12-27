@@ -79,7 +79,7 @@ def remove_expired(db: Database, stores: list[ArtifactStore]) -> int:
                 continue
         try:
             n_files = sum(st.delete_prefix(f"runs/{run_id}/") for st in stores)
-        except Exception as e:  # noqa: BLE001 - see above
+        except Exception as e:  # see above
             if is_outage(e):
                 raise  # the next run would wait for the same storage
             log.warning("the files of an old run were not removed", exc_info=True, extra={"run_id": str(run_id)})

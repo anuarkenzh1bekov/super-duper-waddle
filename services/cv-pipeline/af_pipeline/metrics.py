@@ -38,7 +38,7 @@ for _loop in ("main", "files"):
 Health = Callable[[], tuple[bool, Mapping[str, Any]]]
 
 
-def make_server(port: int, health: Health, host: str = "0.0.0.0") -> ThreadingHTTPServer:  # noqa: S104 - inside compose
+def make_server(port: int, health: Health, host: str = "0.0.0.0") -> ThreadingHTTPServer:  # inside compose
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             path = self.path.partition("?")[0]

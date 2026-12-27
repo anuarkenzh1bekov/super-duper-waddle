@@ -56,7 +56,7 @@ def run_child(cmd: list[str], *, check: Callable[[], None], on_line: Callable[[s
     limit). ``on_line`` gets every line of stdout in the calling thread, so its exceptions reach the stage."""
     setpriv = shutil.which("setpriv")
     guard = [setpriv, "--pdeathsig", "KILL"] if setpriv else []  # not on macOS and Windows
-    proc = subprocess.Popen(  # noqa: S603 - a list, no shell; the caller chooses the program
+    proc = subprocess.Popen(  # a list, no shell; the caller chooses the program
         [*guard, *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
         env=minimal_env(env), start_new_session=True)  # own process group: the whole group is killed below
     assert proc.stdout is not None and proc.stderr is not None

@@ -18,4 +18,5 @@ add_user() { # name of the policy, access key, secret key
 }
 add_user api "$API_ACCESS_KEY" "$API_SECRET_KEY"
 add_user pipeline "$PIPELINE_ACCESS_KEY" "$PIPELINE_SECRET_KEY"
+add_user worker "$WORKER_ACCESS_KEY" "$WORKER_SECRET_KEY"
 echo "storage is ready"

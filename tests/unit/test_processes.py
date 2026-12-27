@@ -81,7 +81,7 @@ def test_scheduler_main_runs_and_stops(monkeypatch):
 
 def get(url):
     try:
-        with urllib.request.urlopen(url, timeout=5) as r:  # noqa: S310 - a fixed local address
+        with urllib.request.urlopen(url, timeout=5) as r:  # a fixed local address
             return r.status, r.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()

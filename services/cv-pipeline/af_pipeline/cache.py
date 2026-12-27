@@ -85,7 +85,7 @@ def artifact_complete(store: ArtifactStore, prefix: str) -> bool:
         if SUCCESS not in names or MANIFEST not in names:
             return False
         return set(read_manifest(store, prefix)["files"]) <= names
-    except Exception as e:  # noqa: BLE001 - only a missing object means "not complete"
+    except Exception as e:  # only a missing object means "not complete"
         if is_missing(e):
             return False
         raise

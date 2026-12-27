@@ -12,6 +12,9 @@ git pull
 python scripts/make_env.py --add-missing     # adds new settings to .env, changes nothing that is there
 docker compose up --build -d
 ```
+A line like `run python scripts/make_env.py --add-missing` from `docker compose` means that the third step was left out: a new
+version needs a setting that `.env` does not have yet.
+
 Runs that are at work go on by themselves. Redis keeps nothing on disk, so a stage that was waiting in the queue may start only
 after about three minutes, when the watchdog sends its message again. To go back, check out the older version and restore the dump
 ("Restore the database"); a database that is newer than the code is not supported.
@@ -24,7 +27,12 @@ are applied again.
 **The update to migration 0012 starts to remove files:** those of failed and canceled runs that ended more than 30 days ago
 (`AF_FAILED_RUN_FILES_KEEP_DAYS`). To keep them, set it to 0 in `.env` before `docker compose up`. Files of successful runs stay.
 
-After the same update look once for old consents of players under 18 without the consent of their guardians:
+**The update to migration 0013** needs new settings: `AF_S3_WORKER_ACCESS_KEY` and `AF_S3_WORKER_SECRET_KEY` (the workers get a
+storage user of their own, which cannot delete a video) and `AF_SHARE_LINK_SECRET`. `--add-missing` writes them. Results of the
+stages behind `track` are computed again in the next run of a match, because their cache keys hold more inputs now. A report that
+is shown does not change by itself. If the players of a run looked wrong (events of players who are not in the line-up), start a new run.
+
+After the update to 0012 look once for old consents of players under 18 without the consent of their guardians:
 `select * from core.consent_record where has_minors and not guardian_consent;`. New ones are refused, old ones were left as they are.
 
 ## Revoke every share link
@@ -75,8 +83,14 @@ Put a new value into `AF_REDIS_PASSWORD` in `.env` (letters and digits only, it 
 ## Rotate a storage key
 
 `docker compose run --rm --no-deps --entrypoint sh minio-init -c 'export MC_CONFIG_DIR=/tmp/mc; mc alias set l http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc admin user remove l "$API_ACCESS_KEY"'`,
-then put new values into `AF_S3_API_ACCESS_KEY` and `AF_S3_API_SECRET_KEY` and run `docker compose up -d`. For the pipeline
-use `PIPELINE_ACCESS_KEY` and `AF_S3_PIPELINE_*`.
+then put new values into `AF_S3_API_ACCESS_KEY` and `AF_S3_API_SECRET_KEY` and run `docker compose up -d`. For the scheduler
+use `PIPELINE_ACCESS_KEY` and `AF_S3_PIPELINE_*`, for the workers `WORKER_ACCESS_KEY` and `AF_S3_WORKER_*`.
+
+## Rotate the secret of the share links
+
+Put a new value into `AF_SHARE_LINK_SECRET` in `.env`, then `docker compose up -d api`. Links that exist go on working, because the
+database holds the hash of each token. If the old value has leaked, somebody who also knows the id of a link can compute its
+token: revoke every share link (see above) and make new ones.
 
 ## Backups
 
@@ -126,15 +140,15 @@ expire. `GET /v1/matches/{id}/consent` shows what was agreed and taken back.
 ## A run is stuck
 
 ```sql
-select r.id, r.status, s.stage, s.status, s.attempt, s.failures, s.heartbeat_at, s.error
+select r.id, r.status, s.stage, s.status, s.attempt, s.failures, s.outages, s.first_outage_at, s.retry_at, s.heartbeat_at, s.error
 from perception.run r join perception.stage_run s on s.run_id = r.id
 where r.status in ('pending','running','waiting_for_input')
 order by r.created_at desc, s.stage;
 ```
 * `running` with an old `heartbeat_at`: the watchdog requeues it within a minute. If it does not, look at `scheduler` in `docker compose ps`: unhealthy means that its loop stands still (`docker compose restart scheduler`).
-* `queued` for minutes: either the worker of this queue is busy with other stages, or the broker lost the message. The watchdog sends the message again after `AF_QUEUED_TIMEOUT_SECONDS`, then after longer and longer pauses; an extra message does no harm.
+* `queued` for minutes: either the worker of this queue is busy with other stages, or the broker lost the message. The watchdog sends the message again after three minutes, then after longer and longer pauses; an extra message does no harm.
 * `waiting_for_input`: the coach has to submit calibration (`POST /v1/matches/{id}/calibration`).
-* `pending` with a time in `retry_at`: the last attempt failed and the next one starts then. `outage_since` in `error` means that the database or the storage did not answer; after 30 minutes of that the run fails.
+* `pending` with a time in `retry_at`: the last attempt failed and the next one starts then. `first_outage_at` (or `outage_since` in `error`, before a stage has started) means that the database or the storage has not answered since then. Such attempts are counted in `outages` and not in `failures`; after 30 minutes of that the run fails.
 * Failed because of the time: the limit is 2 hours for a stage. Give a longer one to a single stage with `AF_STAGE_TIMEOUTS={"detect": 21600}` in `.env` and run `docker compose up -d scheduler worker-cpu worker-gpu`.
 * `failed` after three attempts: read `error`, fix the cause, then start a new run. Finished stages are reused from the cache.
 * Cancel a run: `select perception.cancel_run('<run uuid>');`
@@ -157,7 +171,8 @@ Videos take the most space, then the results of runs. `docker system df -v` show
 select id, match_id, status, attempts, last_error from core.deletion_outbox where status <> 'done';
 ```
 Rows stay `pending` while the scheduler retries (30 attempts with pauses of up to an hour, about 21 hours in all), then become
-`failed`. A row with `leased_until` in the future is being worked on right now. A finished row is checked once more an hour after
+`failed`. `ForeignPrefix` in `last_error` means that the row names files that do not belong to a deleted match. Nothing was removed;
+find out who wrote the row before you try again. A row with `leased_until` in the future is being worked on right now. A finished row is checked once more an hour after
 the longest limit of a stage (three hours by default). Fix the storage problem and run
 `update core.deletion_outbox set status = 'pending', attempts = 0 where status = 'failed';`.
 

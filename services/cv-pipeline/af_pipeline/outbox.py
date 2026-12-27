@@ -90,7 +90,7 @@ def process_outbox(db: Database, stores: list[ArtifactStore], limit: int = 20) -
         try:
             _check_prefixes(db, it)
             n = sum(st.delete_prefix(prefix) for prefix in it["s3_prefixes"] for st in stores)
-        except Exception as e:  # noqa: BLE001 - any storage error: the item stays and is tried again
+        except Exception as e:  # any storage error: the item stays and is tried again
             final = attempts >= MAX_ATTEMPTS or isinstance(e, ForeignPrefix)
             pause = min(10 * 2 ** min(attempts - 1, 9), 3600)
             _finish(db, it, lease, status="failed" if final else it["status"], attempts=attempts,

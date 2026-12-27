@@ -51,6 +51,12 @@ def test_generated_env_is_complete_and_the_admin_token_fits_the_hash():
     assert values(make_env().build(EXAMPLE)[0])["POSTGRES_PASSWORD"] != env["POSTGRES_PASSWORD"]
 
 
+def test_ci_tests_the_images_of_the_stack():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for name in ("postgres", "caddy"):
+        assert COMPOSE["services"][name]["image"] in ci, name
+
+
 def test_images_are_pinned_and_storage_root_stays_with_the_storage():
     for name, svc in COMPOSE["services"].items():
         if "build" not in svc:
@@ -398,6 +404,7 @@ def test_label_values_and_jobs_in_the_alert_rules_are_the_ones_the_code_uses():
         ("af_outbox_items", "status"): {"pending", "failed"},
         ("af_watchdog_total", "action"): {"requeued_running", "failed", "requeued_queued"},
         ("af_scheduler_ticks_total", "outcome"): {"ok", "error"},
+        ("af_scheduler_ticks_total", "loop"): {"main", "files"},
         ("up", "job"): {job["job_name"] for job in PROMETHEUS["scrape_configs"]},
     }
     for rule in ALERTS:
@@ -418,7 +425,7 @@ def test_every_alert_has_an_expression_a_duration_when_it_flaps_and_a_severity()
         assert rule["expr"].strip() and rule["labels"]["severity"] in ("critical", "warning"), rule["alert"]
     assert "alerts.yml" in PROMETHEUS["rule_files"]
     assert {"ApiDown", "ApiServerErrors", "SchedulerDown", "SchedulerStalled", "RunStuck", "StageFailed",
-            "WatchdogGaveUp", "AccessRefusalsSpike", "DeletedFilesDelayed", "DeletedFilesRemain"} <= {r["alert"] for r in ALERTS}
+            "WatchdogGaveUp", "AccessRefusalsSpike", "FileRemovalStalled", "VideoNotChecked", "DeletedFilesDelayed", "DeletedFilesRemain"} <= {r["alert"] for r in ALERTS}
 
 
 def test_every_service_rotates_its_logs():
@@ -435,7 +442,68 @@ def test_database_timeouts_suit_each_service(monkeypatch):
     assert float(api["AF_DB_STATEMENT_TIMEOUT_SECONDS"]) < float(pipe["AF_DB_STATEMENT_TIMEOUT_SECONDS"])
     assert float(api["AF_DB_LOCK_TIMEOUT_SECONDS"]) < float(pipe["AF_DB_LOCK_TIMEOUT_SECONDS"])
     assert float(pipe["AF_DB_LOCK_TIMEOUT_SECONDS"]) < Settings().heartbeat_timeout_seconds
-    assert COMPOSE["services"]["worker-cpu"]["environment"] == pipe  # the workers use the same limits as the scheduler
+    for name in ("worker-cpu", "worker-gpu"):  # the same limits as the scheduler, but a storage key of their own
+        env = dict(COMPOSE["services"][name]["environment"])
+        assert (env.pop("AF_S3_ACCESS_KEY"), env.pop("AF_S3_SECRET_KEY")) == (
+            "${AF_S3_WORKER_ACCESS_KEY}", "${AF_S3_WORKER_SECRET_KEY}")
+        assert env.items() <= pipe.items() and len(env) == len(pipe) - 2
+
+
+def rights(user):
+    """{action: [paths]} of a storage user."""
+    import json
+
+    out: dict[str, list[str]] = {}
+    for st in json.loads((ROOT / f"infra/minio/{user}.json").read_text(encoding="utf-8"))["Statement"]:
+        assert st["Effect"] == "Allow" and set(st) == {"Effect", "Action", "Resource"}
+        for action in st["Action"]:
+            out.setdefault(action, []).extend(r.removeprefix("arn:aws:s3:::actionflow") for r in st["Resource"])
+    return out
+
+
+def test_a_worker_cannot_change_or_delete_a_video():
+    """Workers open files that strangers have made. The videos have no copy, so their key can only read them."""
+    worker = rights("worker")
+    assert worker["s3:GetObject"] == ["/matches/*", "/runs/*"]
+    assert worker["s3:PutObject"] == worker["s3:DeleteObject"] == ["/runs/*"]
+    assert not any("*" in action for user in ("api", "pipeline", "worker") for action in rights(user))
+    assert "s3:PutObject" in rights("api") and rights("api")["s3:PutObject"] == ["/matches/*"]
+    init = (ROOT / "infra/minio/init.sh").read_text(encoding="utf-8")
+    env = COMPOSE["services"]["minio-init"]["environment"]
+    for user in ("api", "pipeline", "worker"):
+        up = user.upper()
+        assert f'add_user {user} "${up}_ACCESS_KEY" "${up}_SECRET_KEY"' in init and {f"{up}_ACCESS_KEY", f"{up}_SECRET_KEY"} <= set(env)
+
+
+def test_every_setting_the_runbook_names_reaches_a_container():
+    """AF_LLM_MAX_TOKENS was recommended there, and nobody passed it on."""
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for doc in ("docs/runbook.md", "README.md", "docs/architecture.md"):
+        named = set(re.findall(r"\bAF_[A-Z0-9_]*[A-Z0-9]\b(?![_*])", (ROOT / doc).read_text(encoding="utf-8")))
+        missing = {n for n in named if not re.search(rf"\b{n}\b", compose)} - {"AF_ADMIN_TOKEN", "AF_TEST_PG_DSN"}
+        assert not missing, doc
+
+
+def test_the_lock_files_fit_the_declared_dependencies_and_each_other():
+    import tomllib
+
+    def norm(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    def locked(name):
+        text = (ROOT / f"requirements/{name}.txt").read_text(encoding="utf-8")
+        blocks = re.split(r"\n(?=[A-Za-z0-9])", "\n" + text)[1:]
+        assert all("--hash=sha256:" in b for b in blocks)
+        return {norm(re.match(r"[\w.-]+", b).group()): re.search(r"==([^\s;]+)", b).group(1) for b in blocks}
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    image, dev = locked("image"), locked("dev")
+    assert image.items() <= dev.items()  # what is tested is what is shipped
+    shipped = project["dependencies"] + extras["api"] + extras["pipeline"] + extras["agent"]
+    assert {norm(re.match(r"[\w.-]+", d).group()) for d in shipped} <= set(image)
+    assert {norm(re.match(r"[\w.-]+", d).group()) for d in shipped + extras["dev"]} <= set(dev)
+    assert "pytest" not in image
 
 
 def test_stop_grace_periods_outlast_the_graceful_shutdown():

@@ -188,7 +188,7 @@ def _validate(db: Database, settings: Settings, prober: Prober, asset: dict[str,
             return "retry"
         log.warning("the video is rejected: the check never comes to its end", exc_info=True)
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
-    except Exception:  # noqa: BLE001 - an untrusted file can break anything
+    except Exception:  # an untrusted file can break anything
         log.warning("the video is rejected: it cannot be read", exc_info=True)
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
 

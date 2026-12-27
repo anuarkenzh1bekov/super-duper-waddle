@@ -36,7 +36,7 @@ def create() -> FastAPI:
             await asyncio.sleep(SWEEP_S)
             try:
                 n = await asyncio.to_thread(store.fail_stale, longest)
-            except Exception:  # noqa: BLE001 - tried again in a minute
+            except Exception:  # tried again in a minute
                 log.warning("could not look for lost questions", exc_info=True)
                 continue
             if n:

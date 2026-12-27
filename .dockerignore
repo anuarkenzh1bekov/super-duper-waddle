@@ -1,7 +1,6 @@
 # only what the image needs
 *
-!pyproject.toml
-!constraints.txt
+!requirements/image.txt
 !packages
 !services
 !infra/migrations

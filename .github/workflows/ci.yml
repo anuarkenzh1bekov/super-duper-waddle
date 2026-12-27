@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57  # as in docker-compose.yml
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -29,7 +29,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install
-        run: pip install -c constraints.txt -e ".[all]"
+        run: |
+          pip install --require-hashes -r requirements/dev.txt
+          pip install --no-deps --no-build-isolation -e .
       - name: Lint
         run: ruff check .
       - name: Types
@@ -45,7 +47,7 @@ jobs:
         # a new CVE must not block unrelated work, but the weekly run is red until it is dealt with
         continue-on-error: ${{ github.event_name != 'schedule' }}
       - name: Unit and database tests
-        run: pytest tests -q -p no:warnings -ra --junitxml=junit.xml
+        run: pytest tests -q -p no:warnings -ra --junitxml=junit.xml --cov --cov-report=term-missing
       - name: Report failures as annotations
         if: failure()
         run: python scripts/ci_annotations.py junit.xml
@@ -66,16 +68,16 @@ jobs:
           docker compose up --build -d --wait --wait-timeout 180 api caddy scheduler worker-cpu worker-gpu agent backup
       - name: Walk through the product
         run: |
-          pip install -c constraints.txt httpx
           docker run --rm --user 0 -v "$RUNNER_TEMP:/out" actionflow-app ffmpeg -loglevel error -y -f lavfi \
             -i testsrc2=size=1280x720:rate=25 -t 65 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /out/match.mp4
-          AF_ADMIN_TOKEN="$(cat "$RUNNER_TEMP/token")" python scripts/smoke.py --video "$RUNNER_TEMP/match.mp4"
+          AF_ADMIN_TOKEN="$(cat "$RUNNER_TEMP/token")" docker run --rm --network host -e AF_ADMIN_TOKEN \
+            -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP:/video:ro" --user 0 actionflow-app python /scripts/smoke.py --video /video/match.mp4
       - name: Uploaded files against the ffprobe of the image
         # the machine of the other job has no ffprobe, so these tests are skipped there
         shell: bash  # with pipefail
         run: |
           docker run --rm --user 0 -v "$PWD:/src:ro" -w /src actionflow-app sh -c "
-            pip install -q --root-user-action=ignore -c constraints.txt pytest &&
+            pip install -q --root-user-action=ignore --require-hashes -r requirements/dev.txt &&
             python -m pytest tests/unit/test_processes.py tests/unit/test_proxy_stage.py -ra -p no:cacheprovider -p no:warnings" | tee "$RUNNER_TEMP/ffprobe.log"
           if grep -q SKIPPED "$RUNNER_TEMP/ffprobe.log"; then exit 1; fi
       - name: Logs of the stack

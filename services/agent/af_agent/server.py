@@ -74,11 +74,11 @@ def create_app(settings: Settings, backend_factory: Callable[[str], DataBackend]
                 if not store.finish(match_id, hypothesis_id, a):
                     log.warning("the answer was not stored: the question was closed before it was answered")
                     return
-            except Exception:  # noqa: BLE001 - the cause goes to the log, the row gets a code
+            except Exception:  # the cause goes to the log, the row gets a code
                 log.error("the question could not be answered", exc_info=True)
                 try:
                     store.fail(match_id, hypothesis_id, "internal_error")
-                except Exception:  # noqa: BLE001 - the sweeper closes the row later
+                except Exception:  # the sweeper closes the row later
                     log.error("the failure could not be stored; the question stays open for a few minutes",
                               exc_info=True)
                 return

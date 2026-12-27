@@ -191,7 +191,7 @@ class StageContext:
     def read_bytes(self, stage: str, name: str) -> bytes:
         try:
             return self.store.get(self.upstream(stage).prefix + name)
-        except Exception as e:  # noqa: BLE001 - the storages have different errors, see is_missing
+        except Exception as e:  # the storages have different errors, see is_missing
             self._refuse_missing(stage, name, e)
             raise
 
@@ -200,7 +200,7 @@ class StageContext:
         path = self.workdir / f"{stage}-{Path(name).name}"
         try:
             self.store.get_file(self.upstream(stage).prefix + name, path)
-        except Exception as e:  # noqa: BLE001 - the storages have different errors, see is_missing
+        except Exception as e:  # the storages have different errors, see is_missing
             self._refuse_missing(stage, name, e)
             raise
         return path

@@ -118,7 +118,7 @@ class StageRunner:
         """A fenced attempt never became the result: its files are garbage (the prefix is the attempt's own)."""
         try:
             self.store.delete_prefix(attempt_prefix(str(sr["run_id"]), sr["stage"], attempt))
-        except Exception:  # noqa: BLE001 - best effort; the run prefix is removed with the match anyway
+        except Exception:  # best effort; the run prefix is removed with the match anyway
             log.warning("files of a discarded attempt were left in the storage", exc_info=True)
 
     def _drop_unreferenced_attempt(self, sr: dict, attempt: int) -> None:
@@ -128,7 +128,7 @@ class StageRunner:
             with self.db.tx() as conn:
                 cur = conn.execute("select artifact_prefix from perception.stage_run where id=%s",
                                    [sr["id"]]).fetchone()
-        except Exception:  # noqa: BLE001 - keeping a file is cheaper than deleting a result
+        except Exception:  # keeping a file is cheaper than deleting a result
             log.warning("the database did not say whether the attempt is the result; its files are kept",
                         exc_info=True)
             return
@@ -199,7 +199,7 @@ class StageRunner:
                         last_emitted = progress["value"]
                         with self.db.tx() as conn:
                             emit(conn, sr["run_id"], "stage.progress", sr["stage"], {"progress": round(last_emitted, 3)})
-                except Exception:  # noqa: BLE001 - transient DB failure, retry on the next tick
+                except Exception:  # transient DB failure, retry on the next tick
                     log.warning("heartbeat was not saved; after %g s without one the stage is given to another worker",
                                 self.settings.heartbeat_timeout_seconds, exc_info=True)
 
@@ -215,7 +215,7 @@ class StageRunner:
             try:
                 with self.db.tx() as conn:
                     return write(conn)
-            except Exception as e:  # noqa: BLE001 - everything else is raised again
+            except Exception as e:  # everything else is raised again
                 if not outage.database_is_away(e) or time.monotonic() + pause > deadline:
                     raise
                 log.warning("the outcome of the stage was not saved, it is tried again in %g s", pause, exc_info=True)
@@ -283,7 +283,7 @@ class StageRunner:
     def _drop_checkpoints(self, ctx: StageContext) -> None:
         try:
             self.store.delete_prefix(ctx.checkpoint_prefix)
-        except Exception:  # noqa: BLE001 - the result is already saved
+        except Exception:  # the result is already saved
             log.warning("temporary parts of a finished stage were left in the storage", exc_info=True)
 
     def _fail(self, sr: dict, attempt: int, err: BaseException, *, permanent: bool = False,

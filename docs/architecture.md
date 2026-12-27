@@ -43,14 +43,17 @@ One Postgres, a schema per owner. The rule is one writer per table.
 
 **Scope.** Every `read` view shows only the matches from the setting `app.match_ids`, which is set per transaction. Without
 it a view is empty. `'*'` works only for trusted roles, so a mistake in the agent cannot open a foreign match. The views have
-`security_barrier`; a test checks the final state of all of them.
+`security_barrier`; a test checks the final state of all of them. The same setting limits what the agent writes: it sees and
+adds only questions of its match and answers each of them once (row rights on `agent.hypothesis`).
 
 **Writes that cross schemas** go through functions with `security definer` and a fixed `search_path`: `create_run`,
 `activate_run`, `cancel_run`, `provide_input`, `delete_match`, `withdraw_consent`, `finish_validation`, `cleanup_expired`.
 Rules such as "no run without consent" are inside them, so no service can go around them. Their errors have the codes
 `AF001`..`AF006`, mapped in `af_common/runs.py`.
 
-**Lock order** is always `core.match`, then `perception.run`, then `perception.stage_run`.
+**Lock order** is always `core.match`, then `perception.run`, then `perception.stage_run`. The pipeline has no right to change a
+match, so it takes that lock with `core.lock_match`. If Postgres still stops a transaction in favour of another one, the api
+repeats the request and a worker repeats the saving of its result.
 
 Units: time in milliseconds of the match video, coordinates in whole centimetres from a corner of the field. `x_att_cm` and
 `y_att_cm` are turned so that the team of the event attacks to the right.
@@ -67,30 +70,40 @@ Deleting a match has a longer limit of its own.
 ## Pipeline
 
 ```
-probe                              -> proxy, calibrate, detect
-detect                             -> track -> teams
-calibrate + track + teams          -> game_state -> events -> metrics
-metrics + proxy                    -> clips
-game_state + events                -> viewer_chunks
-clips + viewer_chunks + proxy      -> finalize
+probe                                          -> proxy, calibrate, detect
+probe + detect                                 -> track -> teams
+probe + calibrate + track + teams              -> game_state
+probe + teams + game_state                     -> events
+teams + game_state + events                    -> metrics
+probe + proxy + events + metrics               -> clips
+probe + teams + game_state + events            -> viewer_chunks
+proxy + events + metrics + clips + viewer_chunks -> finalize
 ```
-The graph is defined in `af_contracts/stages.py`. Waiting for a manual calibration stops only `game_state` and what follows it.
+The graph is defined in `af_contracts/stages.py`. It lists **everything** a stage reads, also what an earlier stage needs already:
+the cache key is made of it, and a stage that reads the result of another one fails. Waiting for a manual calibration stops only
+`game_state` and what follows it.
 
 * **State is in Postgres.** Redis carries only "run stage N" messages; if one is lost, the watchdog sends it again with
   growing pauses, also while the queue is busy with other stages. A message that comes twice is harmless.
 * **Attempts are fenced.** A worker claims a stage and gets an attempt number. It writes files under `runs/<run>/<stage>/a<N>/`
-  and commits with a compare-and-set on that number. A worker that was considered dead and comes back cannot commit. Files of a
-  failed attempt are removed. A worker that was killed cannot do that; what it leaves goes with the files of the run.
+  and commits with a compare-and-set on that number. A worker that was considered dead and comes back cannot commit. When the
+  commit is interrupted (a deadlock, a lost connection), only the commit is repeated and not the work; a result that was saved
+  although the answer was lost is recognized. Files of a failed attempt are removed. A worker that was killed cannot do that; what it leaves goes with the files of the run.
 * **Heartbeat.** A stage without a heartbeat for a minute goes back to work. After 3 failures the stage and the run fail; an
   error that a retry cannot fix fails at once. Pauses between attempts grow. An error of memory is counted separately
   (`resource_failures`), so that a stage can take a smaller batch next time.
 * **Time limits.** A stage has 2 hours or its own limit from `AF_STAGE_TIMEOUTS`. The limit is written to the attempt when it
   starts, and the heartbeat and the watchdog read it there. The stage is asked to stop first; then come the soft and the hard
   limit of Celery and the watchdog. A result that is late is still accepted while its attempt is the current one.
-* **Outages.** When the database or the storage does not answer, a stage waits and is tried again with growing pauses. After
-  30 minutes and at least 5 tries it fails with the reason: a query that is always too slow must not go on for ever.
+* **Outages** (`outage.py`). When the database or the storage does not answer, a stage waits and is tried again with growing
+  pauses, up to 5 minutes each. These tries do not count as failures. After 30 minutes and at least 5 tries the stage fails with
+  the reason. This holds for the lookup in the cache, for a stage at work and for ffmpeg, which reads the video by itself: after
+  an error there the storage is asked whether it answers. A refused access or a missing file is not an outage. After a restart
+  of the database the watchdog gives all workers a minute to report again.
+* **The end of a run** has a transaction of its own: the last stage, the status of the run and the activation of the first run of
+  a match are not mixed. If the scheduler dies in between, its next pass finishes the run.
 * **Cache.** Key = stage, version of its code, version of the sport plugin (only for the stages that use it), hashes of the
-  outputs of its dependencies, the settings it reads, manual input, hash of the files of its model. A hit takes the files of
+  outputs of all its dependencies, the settings it reads, manual input, hash of the files of its model. A hit takes the files of
   the earlier run, which stay where they are, and writes the database rows again; it needs every file of the manifest. **The
   version of the code is a number that a person raises.** A change of a stage without it gives old results. A setting that the
   stage reads without declaring it is an error.
@@ -110,7 +123,8 @@ The graph is defined in `af_contracts/stages.py`. Waiting for a manual calibrati
 
 **The scheduler** runs its jobs in one loop; a failing job is tried less and less often and does not stop the others. Files of
 deleted matches are removed in a separate thread, because that can take minutes: an item is leased for 15 minutes and no
-transaction is open meanwhile. `/healthz` on port 9101 fails when the loop has stood still for 5 minutes or this thread is
+transaction is open meanwhile. Only the folders of a match and of runs that no longer exist are removed; an item that names
+anything else fails. One run whose files or metrics cannot be processed does not keep the others waiting. `/healthz` on port 9101 fails when the loop has stood still for 5 minutes or this thread is
 gone; `/metrics` is on the same port.
 
 ## What people change
@@ -126,6 +140,14 @@ gone; `/metrics` is on the same port.
   attacks. A period holds its start and not its end. Zones and questions about a half follow them. An event in no period has no
   attacking coordinates and is in no zone; the answer counts such events in `events_outside`.
 * **Calibration**: at least four points, no three on one line, when a run waits for it.
+
+**Repeated requests.** Requests that create something (match, upload, run, correction, share link, question) and the withdrawal of
+a consent take an `Idempotency-Key`: the same key with the same body gets the first answer and does nothing. The token of a share
+link is not part of the stored answer; it is computed again from `AF_SHARE_LINK_SECRET` and the id of the link. A question gets
+its id from the key, so it is asked once even when the answer of the agent was lost.
+
+**Lists** that grow (matches, runs, corrections, tracks, questions) take `limit` and `cursor` and answer with `next_cursor`, which
+is null on the last page.
 
 Every change by the admin is written to `core.audit_log` with ids and codes, without names and texts, and kept for 90 days.
 
@@ -204,16 +226,20 @@ worker without a shell, with a time limit and with lists of allowed protocols an
 video would otherwise make it request internal addresses. **Any later stage that opens the original with ffmpeg must use the
 same `SAFE_INPUT`.**
 
-Access: one admin token, of which only the hash is configured, and share links (random token, hash stored, 30 days, read only,
-can be revoked). Both are exchanged for a cookie; each has its own, so an admin who opens a link stays the admin. A foreign
+Each service has a storage user with only the rights it needs. The workers, which open the uploaded files, can read a video and
+cannot change or delete it; only the scheduler removes files of matches.
+
+Access: one admin token, of which only the hash is configured, and share links (a token that cannot be guessed, hash stored, 30 days,
+read only, can be revoked). Both are exchanged for a cookie; each has its own, so an admin who opens a link stays the admin. A foreign
 match looks the same as a missing one. Unsafe requests need the header `x-af-csrf` and `SameSite=Strict` cookies. Limits per
-address and for logins, questions and uploads are counted in memory. The logs of the api and of Caddy keep only the network of a
+address and for logins, questions, uploads and open event streams are counted in memory. The address in `X-Forwarded-For` is believed
+only when Caddy sends it (`AF_TRUSTED_PROXY`). The logs of the api and of Caddy keep only the network of a
 visitor (`/24`, for IPv6 `/48`).
 
 ## Checks
 
 `tests/unit` needs nothing, `tests/db` needs a Postgres: it applies the real migrations and connects as the real roles. CI also
-runs the linter, the type checker, an audit of dependencies (it blocks only the weekly run), builds the image, starts the whole
+runs the linter, the type checker, an audit of dependencies (it blocks only the weekly run), asks for a coverage of 90 %, builds the image, starts the whole
 stack and walks through the product with `scripts/smoke.py`.
 
 ## Planned and not built

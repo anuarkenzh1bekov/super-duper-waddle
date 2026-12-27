@@ -71,7 +71,7 @@ class Loop:
                 continue
             try:
                 job.fn()
-            except Exception:  # noqa: BLE001 - the loop must survive any failure of a single job
+            except Exception:  # the loop must survive any failure of a single job
                 job.failures += 1
                 pause = max(job.every, min(job.every * 2 ** min(job.failures, 10), MAX_PAUSE_SECONDS))
                 job.due = now + pause

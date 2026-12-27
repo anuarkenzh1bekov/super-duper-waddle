@@ -140,7 +140,7 @@ class Dispatcher:
                     " extract(epoch from clock_timestamp() - (s.error->>'outage_since')::timestamptz) as elapsed",
                     {"type": d["type"], "msg": d["message"][:500], "max": outage.MAX_PAUSE_SECONDS,
                      "base": BROKER_RETRY_SECONDS, "run": run_id, "stage": stage}).fetchone()
-        except Exception:  # noqa: BLE001 - the pass is tried again on the next tick
+        except Exception:  # the pass is tried again on the next tick
             log.error("the outage of a stage could not be recorded", exc_info=True, extra={"stage": stage})
             return
         if row is None:
@@ -205,7 +205,7 @@ class Dispatcher:
             impl = self.impls[stage]
             ops = impl.build_db_ops(run, match, stored_files(self.store, hit["artifact_prefix"])) \
                 if impl.db_outputs else None
-        except Exception as e:  # noqa: BLE001 - a file that vanished is not an outage: it is computed again
+        except Exception as e:  # a file that vanished is not an outage: it is computed again
             if not is_missing(e):
                 raise
             log.warning("a cached file vanished while it was read, the stage is computed again",
@@ -217,7 +217,7 @@ class Dispatcher:
         for i, (sr_id, queue, limit) in enumerate(batch):
             try:
                 self.enqueue(str(sr_id), queue, limit)
-            except Exception as e:  # noqa: BLE001 - any broker error
+            except Exception as e:  # any broker error
                 log.error("the broker did not accept the message; the stages wait %d s and are sent again",
                           BROKER_RETRY_SECONDS, exc_info=True, extra={"queue": queue, "n_stages": len(batch) - i})
                 with self.db.tx() as conn:

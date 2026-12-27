@@ -57,13 +57,13 @@ models, run the question set on a processed match:
 
 ## Tests
 ```bash
-python -m venv .venv && . .venv/bin/activate && pip install -c constraints.txt -e ".[all]"
+python -m venv .venv && . .venv/bin/activate && pip install --require-hashes -r requirements/dev.txt && pip install --no-deps --no-build-isolation -e .
 pytest tests/unit                       # no DB needed
 AF_TEST_PG_DSN="host=127.0.0.1 port=5432 user=postgres dbname=postgres" pytest tests   # + tests against a real DB
 ```
 `AF_TEST_PG_DSN` is a superuser of a test Postgres 15+ cluster. The tests create fresh databases, apply the
 migrations, and connect as each role (`api_rw`, `pipeline_rw`, `agent_ro`, …). API tests use moto for S3.
-`ruff check .` and `mypy` check the code; both are in the development packages.
+`ruff check .` and `mypy` check the code; both are in the development packages. CI also asks for a test coverage of 90 % (`pytest --cov`).
 CI (`.github/workflows/ci.yml`) runs all of this and also builds the image, starts the stack and runs `scripts/smoke.py`.
 
 ## Logs
@@ -87,4 +87,4 @@ ERROR   af.api  GET /v1/auth/me failed: the database is not available  [request_
 * The database is dumped once a day by the service `backup`, and a dump counts only after it was restored in a scratch database. The dumps stay on the same machine until you copy them, and video files have no backup.
 * Prometheus and Grafana are not in `docker-compose.yml`. The services export metrics; a scrape config and the rules for alerts are in `infra/observability`. Without a Prometheus nobody is told about a failure.
 * The agent is the only service with access to the internet, and that access is not limited to the address of the model.
-* Dependency versions are pinned in `constraints.txt` (regenerate it with `pip freeze --exclude-editable` after an upgrade).
+* Dependency versions are pinned with their hashes in `requirements/` (`image.txt` for the image, `dev.txt` with the tools of development). The command that writes them is at the top of each file.

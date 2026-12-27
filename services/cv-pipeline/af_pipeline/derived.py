@@ -35,7 +35,7 @@ def refresh_metrics(db: Database, failing: dict[Any, tuple[int, float]] | None =
             try:
                 done += _refresh_one(db, run_id)
                 failing.pop(run_id, None)
-            except Exception:  # noqa: BLE001 - one broken match must not stop the others
+            except Exception:  # one broken match must not stop the others
                 n = failing.get(run_id, (0, 0.0))[0] + 1
                 pause = min(2 ** min(n, 10), MAX_PAUSE_SECONDS)
                 failing[run_id] = (n, time.monotonic() + pause)
