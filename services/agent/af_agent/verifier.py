@@ -65,7 +65,9 @@ _LATIN = str.maketrans("АВ", "AB")
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
 # looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not. Neither does "the last
 # quarter of our shots": there the same words are a quantity.
-_NOT_A_SHARE = r"(?!\s+of\s+(?!(?:(?:the|this|that|a|each|every)\s+)?(?:match|game|season|play|pitch|field|court|period|set)\b))"
+_NOT_A_SHARE = (r"(?!\s+of\s+(?:(?:the|our|their|its|his|your|my|all|these|those)\s+)*(?:\w+\s+)?(?:shots|passes|attacks|goals|points"
+                r"|crosses|corners|fouls|turnovers|losses|possessions|episodes|chances|tackles|duels|serves|rallies|blocks|attempts"
+                r"|touches)\b)")
 _NOT_A_SHARE_RU = (r"\b(?!\s+(?:(?:наших|своих|их|его|всех|этих|точных|опасных)\s+)*(?:ударов|передач|пасов|атак|мячей|голов|потерь"
                    r"|владений|фолов|угловых|очков|подач|эпизодов|моментов|бросков|розыгрышей|блоков)\b)")
 FOOTBALL_PHRASES = re.compile(

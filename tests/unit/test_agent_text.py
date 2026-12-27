@@ -202,6 +202,7 @@ ALLOWED_TEXTS = [
     "The third shot came late.", "It happened in the third period.", "The last quarter was calm.",
     "Это было в третьем периоде.", "Третья атака удалась.", "В четвертом эпизоде мяч ушел.",
     "В третьей четверти мы забили.", "В последней четверти было тихо.", "Третью четверть мы отдали.", "Our third-quarter press worked.",
+    "The second half of extra time was calm.", "We slept in the first half of our game.", "The second half of the first set was calm.",
     "The second half of the match was calm.", "In the last quarter of the game we pressed.", "Первая четверть была тихой.",
     "Мы давили во второй половине матча.", "The fifth set was long.", "В пятой партии мы устали.", "Соңғы ширекте тыныш болды.", "Үшінші ширекте шабуыл болды.",
 ]
@@ -212,7 +213,7 @@ ALLOWED_TEXTS = [
     "Двадцатая атака удалась.", "Шестой удар был точным.", "Восьмая минута была тихой.", "Оныншы минутта соқтық.",
     "Он бесінші минутта соқтық.", "Четверть ударов была точной.", "Ширегі ғана дәл болды.",
     "Первая четверть ударов пришлась на углы.", "Последнюю четверть своих ударов они сделали с углов.", "Во второй половине атак мы спешили.",
-    "The last quarter of our shots went wide.", "The second half of the passes failed.",
+    "The last quarter of our shots went wide.", "The second half of the passes failed.", "The first half of our long attacks failed.",
 ])
 def test_ordinals_that_somebody_must_have_counted_are_numbers(template):
     with pytest.raises(VerifyError) as e:
