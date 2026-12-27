@@ -520,13 +520,16 @@ def test_a_run_that_is_complete_but_was_not_finished_is_finished_later(pg, make,
 # ------------------------------------------------------------------ one broken item does not stop the others
 def test_runs_whose_metrics_cannot_be_computed_do_not_keep_the_others(pg, make, admin, monkeypatch):
     eng = make()
-    derived.refresh_metrics(eng.db, limit=1000)
+    derived.refresh_metrics(eng.db, limit=1000)  # what earlier tests left in this database
+    mine = []
     for _ in range(4):
         mid = seed_match(pg)
         rid = new_run(eng, mid)
         assert drive(eng, rid) == "succeeded"
         admin.execute("insert into perception.metrics_refresh (run_id, match_id) values (%s,%s)", [rid, mid])
-    order = [r[0] for r in admin.execute("select run_id from perception.metrics_refresh where done_version < version order by run_id")]
+        mine.append(rid)
+    order = [r[0] for r in admin.execute("select run_id from perception.metrics_refresh where run_id = any(%s::uuid[]) order by run_id",
+                                         [mine])]
     broken, real = set(order[:2]), derived._refresh_one
 
     def refresh(db, run_id):

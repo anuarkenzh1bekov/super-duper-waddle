@@ -92,6 +92,7 @@ def test_version_changes_when_an_edited_event_is_edited_again(setup, pg):
 def test_answers_are_stored_with_warnings_and_lost_ones_are_closed(setup, pg):
     _, mid, agent_db = setup
     store = PgStore(agent_db)
+    store.fail_stale(older_than_s=0)  # what earlier tests left in this database
     done, lost, fresh = (store.create(mid, "q", None) for _ in range(3))
     store.finish(mid, done, Answer("answered", kind="descriptive", text="t", text_source="template",
                               warnings=[{"code": "step_failed"}]))

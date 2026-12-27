@@ -222,7 +222,9 @@ def test_the_agent_writes_only_about_the_match_in_its_scope(pg):
                 c.execute("select set_config('app.match_ids', %s, true)", [scope])
                 c.execute(insert, [new_id(), other])
         # what nobody works on any more is closed for all matches, by a function that can do nothing else
-        assert c.execute("select agent.close_stale(3600)").fetchone()[0] == 0
+        c.execute("select agent.close_stale(3600)")
+        with conn(pg, "api_rw") as reader:  # it is not an hour old
+            assert reader.execute("select status from agent.hypothesis where id=%s", [theirs]).fetchone() == ("running",)
         assert c.execute("select agent.close_stale(0)").fetchone()[0] >= 1
     with conn(pg, "api_rw") as c:  # the api reads the questions of all matches
         assert c.execute("select status, error->>'code' from agent.hypothesis where id=%s", [theirs]).fetchone() \
