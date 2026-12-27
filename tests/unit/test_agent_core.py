@@ -5,6 +5,7 @@ import pytest
 from af_agent import stats
 from af_agent import verdict as V
 from af_agent.verifier import VerifyError, render, result_id
+from tests.agent_fakes import decide_proportions
 
 
 def test_wilson_known_values():
@@ -30,29 +31,29 @@ def test_t_quantile_matches_table_values():
 
 
 def test_verdict_rules():
-    assert V.decide_proportions(3, 4, 10, 40).reason == "few_episodes"
-    assert V.decide_proportions(5, 6, 5, 6, ).reason == "wide_ci"
-    c = V.decide_proportions(95, 100, 40, 100)
+    assert decide_proportions(3, 4, 10, 40).reason == "few_episodes"
+    assert decide_proportions(5, 6, 5, 6, ).reason == "wide_ci"
+    c = decide_proportions(95, 100, 40, 100)
     assert (c.label, c.reason) == (V.CONFIRMED, "effect_above_threshold")
-    n = V.decide_proportions(50, 400, 52, 400)
+    n = decide_proportions(50, 400, 52, 400)
     assert (n.label, n.reason) == (V.NOT_CONFIRMED, "effect_below_threshold")
-    reverse = V.decide_proportions(20, 100, 60, 100)
+    reverse = decide_proportions(20, 100, 60, 100)
     assert reverse.label == V.NOT_CONFIRMED  # a reverse effect does not confirm the hypothesis
-    inc = V.decide_proportions(30, 60, 24, 60)
+    inc = decide_proportions(30, 60, 24, 60)
     assert (inc.label, inc.reason) == (V.INSUFFICIENT, "inconclusive")
 
 
 def test_metric_specific_min_effect_changes_verdict():
     # an 18 pp lift clears the default 10 pp threshold but not a stricter 25 pp one
-    default = V.decide_proportions(66, 100, 48, 100)
-    strict = V.decide_proportions(66, 100, 48, 100, min_effect_pp=25)
+    default = decide_proportions(66, 100, 48, 100)
+    strict = decide_proportions(66, 100, 48, 100, min_effect_pp=25)
     assert default.label == V.CONFIRMED
     assert (strict.label, strict.reason) == (V.INSUFFICIENT, "inconclusive")
 
 
 def test_sensitivity_and_caveat():
-    full = V.decide_proportions(95, 100, 40, 100)
-    weak = V.decide_proportions(3, 6, 4, 6)
+    full = decide_proportions(95, 100, 40, 100)
+    weak = decide_proportions(3, 6, 4, 6)
     assert V.with_sensitivity(full, full) is full
     s = V.with_sensitivity(full, weak)
     assert (s.label, s.reason) == (V.INSUFFICIENT, "depends_on_recognition_quality")

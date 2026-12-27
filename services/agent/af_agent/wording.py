@@ -146,7 +146,7 @@ def plain_results(results: dict[str, dict[str, Any]], our_side: str | None, lang
             name = describe_cohort(args["spec"], our_side, lang)
         if args.get("team_side") and r["tool"] == "get_metric":
             name += text("list_sep", lang) + _who(args["team_side"], our_side, lang)
-        if args.get("field"):
+        if args.get("field") and args.get("op", "mean") == "mean":  # a count has no field to take the mean of
             name += "; " + text("mean_of", lang, field=_label(args["field"], lang))
         values = _listed(r, our_side, lang)
         cut = len(values) > MAX_LISTED or any(isinstance(v, list) and len(v) > MAX_ITEMS for v in r["data"].values())

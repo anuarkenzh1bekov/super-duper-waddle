@@ -25,6 +25,7 @@ def _words(*groups: str) -> re.Pattern[str]:
 # "one", "один", "бір" are left out: they are mostly not numbers ("one of the reasons"). So is the Kazakh "он" (ten),
 # which is "he" in Russian. Ordinals are allowed: "the second half", "во втором тайме".
 NUMBER_WORDS = _words(
+    r"zero|nil|nought|н[оу]л(?:ь|я|ю|е|[её]м|и|ей|ям|ями|ях)|нулев\w*|нөл\w*",
     r"two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty|sixty|seventy",
     r"eighty|ninety|hundreds?|thousands?|dozens?|percent|per cent|twice|thrice|doubled?|tripled?|couple|pair\s+of",
     r"every\s+(?:other|second|third|fourth|fifth|tenth)|(?:a|one)\s+(?:fif|six|seven|eigh|nin|ten)th",
@@ -45,13 +46,17 @@ VERDICT_WORDS = re.compile(
     r"|^\W*(?:yes|no|да|нет|иә|жоқ)\s*[,.!:;—–-]", re.IGNORECASE)
 
 OURS = _words(r"our|ours|we|us|наш\w*|мы|нас|нам|нами|біз\w*")
-OPPONENT = _words(r"opponents?|opposition|rivals?|other team|соперник\w*|противник\w*|қарсылас\w*")
+# "их" alone is often about events ("всего их было ..."), so it counts only before a word: "их удары"
+OPPONENT = _words(r"opponents?|opposition|rivals?|other team|they|their|theirs",
+                  r"соперник\w*|противник\w*|они|у\s+них|их\s+(?!был|всего|стал|оказал)[^\W\d_]{3,}",
+                  r"қарсылас\w*|олар\w*")
 NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b")
 
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
 # looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not.
 FOOTBALL_PHRASES = re.compile(
     r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b|\bhalf[\s-]time\b"
+    r"|\bthe\s+third\s+(?!of\b)[a-z]+|\b(?:first|second|third|fourth|last|final)\s+quarter\b"  # the ordinal
     r"|\b(?:в|на)?\s*(?:своей|чужой|первой|второй|финальной|последней|атакующей|защитной|средней)"
     r"\s+(?:половин\w*|трети?\w*)(?:\s+пол[яеі]\w*)?"
     r"|\bво\s+(?:первом|втором)\s+тайме\b|\bв\s+(?:первом|втором)\s+тайме\b"
@@ -61,7 +66,8 @@ FOOTBALL_PHRASES = re.compile(
 # Words for a part of something: half, third, twice, "in two", and their Russian and Kazakh forms.
 FRACTIONS = _words(
     r"half|halves|third|thirds|quarter|quarters|double|doubled|triple|tripled|twice|thrice|most|majority|several",
-    r"половин\w*|треть\w*|четверт\w*|вдвое|втрое|дважды|трижды|пополам|в\s+два\s+раза|в\s+три\s+раза"
+    # not "третьем", "четвертом": those are ordinals
+    r"половин\w*|треть|третью|трет(?:и|ей|ям|ями|ях)|четвертью?|четверт(?:и|ей|ям|ями|ях)|вдвое|втрое|дважды|трижды|пополам|в\s+два\s+раза|в\s+три\s+раза"
     r"|большинств\w*|несколько|большая\s+часть",
     r"жарт\w*|үштен\w*|төрттен\w*|екіге|екі\s+есе|үш\s+есе|көпшілік\w*|бірнеше",
 )

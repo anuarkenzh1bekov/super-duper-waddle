@@ -4,7 +4,7 @@ import pytest
 
 from af_agent.llm import LLMError
 from af_agent.planner import Agent, Answer
-from af_agent.store import MemoryStore
+from tests.agent_fakes import MemoryStore
 from tests.unit.test_agent_planner import FakeLLM, plan_json
 from tests.unit.test_agent_tools import make
 
@@ -12,16 +12,16 @@ from tests.unit.test_agent_tools import make
 def test_a_closed_question_is_not_finished_again():
     store = MemoryStore()
     hid = store.create("m", "q", None)
-    assert store.fail(hid, "agent_restarted") is True
-    assert store.finish(hid, Answer("answered", verdict="confirmed")) is False
+    assert store.fail("m", hid, "agent_restarted") is True
+    assert store.finish("m", hid, Answer("answered", verdict="confirmed")) is False
     assert store.rows[hid]["status"] == "failed" and "answer" not in store.rows[hid]
 
 
 def test_a_finished_question_is_not_failed_again():
     store = MemoryStore()
     hid = store.create("m", "q", None)
-    assert store.finish(hid, Answer("answered")) is True
-    assert store.fail(hid, "internal_error") is False
+    assert store.finish("m", hid, Answer("answered")) is True
+    assert store.fail("m", hid, "internal_error") is False
     assert store.rows[hid]["status"] == "done"
 
 

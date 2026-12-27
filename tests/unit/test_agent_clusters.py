@@ -10,11 +10,11 @@ import random
 import pytest
 
 from af_agent import verdict as V
-from af_agent.memory_backend import MemoryBackend
 from af_agent.model import CohortSpec, Event, EventFilter, Period, Predicate
 from af_agent.stats import newcombe_diff
 from af_agent.toolbox import ToolBox
-from af_agent.verdict import Arm, arm_of, decide_arms, decide_proportions
+from af_agent.verdict import Arm, arm_of, decide_arms
+from tests.agent_fakes import MemoryBackend, decide_proportions
 
 FOREVER = [Period(1, 0, 10**9)]
 

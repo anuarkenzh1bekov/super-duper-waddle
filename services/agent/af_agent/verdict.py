@@ -94,13 +94,6 @@ def decide_arms(
     return v(INSUFFICIENT, "inconclusive")
 
 
-def decide_proportions(
-    k1: int, n1: int, k2: int, n2: int, policy: VerdictPolicy = VerdictPolicy(), *, min_effect_pp: float | None = None
-) -> Verdict:
-    """Independent trials: every trial is its own cluster. Kept for plain counts."""
-    return decide_arms(Arm(k1, n1, n1), Arm(k2, n2, n2), policy, min_effect_pp=min_effect_pp)
-
-
 def with_sensitivity(full: Verdict, without_low_conf: Verdict) -> Verdict:
     """Recompute without low-confidence events. A label change means the result depends on recognition quality."""
     if full.label == without_low_conf.label:

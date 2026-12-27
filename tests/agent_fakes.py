@@ -1,11 +1,15 @@
-"""In-memory backend: lets the tools be tested and developed without a database."""
+"""Stand-ins for the database of the agent."""
 
 from __future__ import annotations
 
+import dataclasses
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from af_agent.model import Event, Period
+from af_agent.planner import Answer
+from af_agent.verdict import Arm, Verdict, VerdictPolicy, decide_arms
 
 
 @dataclass
@@ -60,3 +64,35 @@ class MemoryBackend:
 
     def correction_version(self) -> int:
         return self.version
+
+
+@dataclass
+class MemoryStore:
+    rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def create(self, match_id: str, question: str, run_id: str | None, hypothesis_id: str | None = None) -> str | None:
+        hid = hypothesis_id or str(uuid.uuid4())
+        if hid in self.rows:
+            return None
+        self.rows[hid] = {"match_id": match_id, "question": question, "status": "running"}
+        return hid
+
+    def finish(self, match_id: str, hypothesis_id: str, answer: Answer) -> bool:
+        row = self.rows[hypothesis_id]
+        if row["status"] != "running" or row["match_id"] != match_id:
+            return False
+        row.update(status="failed" if answer.status == "error" else "done", answer=dataclasses.asdict(answer))
+        return True
+
+    def fail(self, match_id: str, hypothesis_id: str, code: str) -> bool:
+        row = self.rows[hypothesis_id]
+        if row["status"] != "running" or row["match_id"] != match_id:
+            return False
+        row.update(status="failed", error={"code": code})
+        return True
+
+
+def decide_proportions(k1: int, n1: int, k2: int, n2: int, policy: VerdictPolicy = VerdictPolicy(), *,
+                       min_effect_pp: float | None = None) -> Verdict:
+    """The rule of the verdict on plain counts: every trial is an episode of its own."""
+    return decide_arms(Arm(k1, n1, n1), Arm(k2, n2, n2), policy, min_effect_pp=min_effect_pp)

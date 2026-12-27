@@ -6,6 +6,7 @@ verifier can substitute them by path. Row counts are capped; a capped result say
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 from typing import Any
 
@@ -204,20 +205,25 @@ class ToolBox:
             return self._split(triggers, [e for e in known if e.outcome == spec.outcome_is],
                                [e for e in known if e.outcome != spec.outcome_is], [])
         pred = spec.predicate
-        candidates = [e for e in (pool if pool is not None else self._events) if e.type_code == pred.type_code
-                      and (pred.outcome is None or e.outcome == pred.outcome)]
-        followed, not_followed, censored = [], [], []
+        candidates: dict[int | None, list[Event]] = defaultdict(list)  # by period, in the order of time
+        for e in pool if pool is not None else self._events:
+            if e.type_code == pred.type_code and (pred.outcome is None or e.outcome == pred.outcome):
+                candidates[e.period_no].append(e)
+        times = {no: [e.t_ms for e in evs] for no, evs in candidates.items()}
+        followed: list[Event] = []
+        not_followed: list[Event] = []
+        censored: list[Event] = []
         for t in triggers:
             period = self._periods.get(t.period_no) if t.period_no is not None else None
             if period is not None and t.t_ms + pred.within_ms > period.t_end_ms:
                 # The window runs past the end of the period. It is left out with or without a hit: to keep the
                 # hits and drop only the misses would raise the rate.
                 censored.append(t)
-            elif any(t.t_ms < c.t_ms <= t.t_ms + pred.within_ms and c.period_no == t.period_no
-                     and self._team_ok(pred.team, t, c) for c in candidates):
-                followed.append(t)
-            else:
-                not_followed.append(t)
+                continue
+            at = times.get(t.period_no, [])
+            window = slice(bisect_right(at, t.t_ms), bisect_right(at, t.t_ms + pred.within_ms))
+            hit = any(self._team_ok(pred.team, t, c) for c in candidates.get(t.period_no, [])[window])
+            (followed if hit else not_followed).append(t)
         yes, no = (followed, not_followed) if pred.occurs else (not_followed, followed)
         return self._split(triggers, yes, no, censored)
 
@@ -293,8 +299,8 @@ class ToolBox:
         self._spend()
         for s in (group, baseline):
             self._validate_cohort(s)
-        if (group.predicate, group.outcome_is) != (baseline.predicate, baseline.outcome_is):
-            raise ToolError("measures_differ", {"hint": "predicate and outcome_is must be the same in both groups"})
+        if any(getattr(group, f) != getattr(baseline, f) for f in ("predicate", "outcome_is", "dedupe_ms")):
+            raise ToolError("measures_differ", {"hint": "predicate, outcome_is and dedupe_ms must be the same in both groups"})
         min_effect_pp = self._min_effect_pp(group)
         a, b = self._counted(group), self._counted(baseline)
         warnings = []

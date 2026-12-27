@@ -1,10 +1,10 @@
 import pytest
 
-from af_agent.memory_backend import MemoryBackend
 from af_agent.model import CohortSpec, Event, EventFilter, Period, Predicate, ToolError
 from af_agent.toolbox import ToolBox
 from af_agent.verifier import render
 from af_agent.wording import plain_results
+from tests.agent_fakes import MemoryBackend
 
 PERIODS = [Period(1, 0, 300_000), Period(2, 300_000, 600_000)]
 LOSS = EventFilter(types=["possession_loss"])
@@ -317,3 +317,19 @@ def test_groups_without_events_are_shown_as_zero():
     assert tb.aggregate(EventFilter(types=["pass"])).data["rows"] == {"all": 0}
     mean = tb.aggregate(EventFilter(types=["shot"]), op="mean", field="t_ms", group_by="team_side").data["rows"]
     assert mean == {"A": None, "B": 400_000}
+
+
+def test_groups_measured_with_different_dedupe_are_refused():
+    with pytest.raises(ToolError) as e:
+        ToolBox(make()).compare_cohorts(spec("A", dedupe_ms=5000), spec("B"))
+    assert e.value.code == "measures_differ" and "dedupe_ms" in e.value.params["hint"]
+
+
+def test_the_window_is_open_at_the_trigger_and_closed_at_its_end():
+    def k(*times):
+        return box(losses([10_000]) + shots(times)).rate(spec("A")).data["k"]
+
+    assert [k(9_999), k(10_000), k(10_001), k(15_000), k(15_001)] == [0, 0, 1, 1, 0]
+    assert k(9_000, 16_000) == 0 and k(9_000, 12_000, 16_000) == 1
+    # a hit of the wrong team does not hide the right one behind it
+    assert box(losses([10_000]) + shots([11_000], side="A") + shots([12_000])).rate(spec("A")).data["k"] == 1

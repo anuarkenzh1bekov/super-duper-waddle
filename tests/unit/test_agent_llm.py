@@ -148,3 +148,20 @@ def test_the_provider_is_chosen_by_the_settings():
     assert isinstance(make_provider(Settings(anthropic_api_key=KEY)), AnthropicProvider)  # the older setting
     p = make_provider(Settings(llm_provider="openai_compatible", llm_base_url="http://x/v1", llm_model="m"))
     assert isinstance(p, OpenAICompatibleProvider)
+
+
+def test_a_server_that_wants_the_other_name_of_the_limit_gets_it_on_the_next_request():
+    """Newer models of OpenAI refuse max_tokens. The planner repeats a "provider_error" once, so the first question works too."""
+    def openai(request, lib):
+        if "max_tokens" in json.loads(request.content):
+            return lib.Response(400, json={"error": {"message": "Unsupported parameter: 'max_tokens' is not supported with this"
+                                                                " model. Use 'max_completion_tokens' instead."}})
+        return lib.Response(200, json=chat("plan"))
+
+    seen = []
+    p = compatible(openai, seen, llm_max_tokens=77)
+    with pytest.raises(LLMError) as e:
+        p.complete("s", "u")
+    assert e.value.reason == "provider_error"
+    assert p.complete("s", "u") == "plan" and p.complete("s", "u") == "plan"
+    assert [json.loads(r.content).get("max_completion_tokens") for r in seen] == [None, 77, 77]

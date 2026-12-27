@@ -257,7 +257,7 @@ def test_questions_flow_and_access_rules(env, pg):
     assert c.post(f"/v1/matches/{ready}/questions", json={"text": "again"}).status_code == 503
     # the agent service writes the row; the api only reads it
     hid = "00000000-0000-0000-0000-0000000000aa"
-    with psycopg.connect(pg("agent_ro"), autocommit=True) as a:
+    with psycopg.connect(pg(None), autocommit=True) as a:
         a.execute("insert into agent.hypothesis (id, match_id, question, status, verdict) values (%s,%s,'q','done','confirmed')",
                   [hid, ready])
     got = c.get(f"/v1/hypotheses/{hid}").json()
@@ -272,7 +272,7 @@ def test_questions_flow_and_access_rules(env, pg):
         ans = Agent(FakeLLM(json.dumps(plan), "Done.")).ask("q", PgBackend(agent_db, ready))
         store = PgStore(agent_db)
         warned = store.create(ready, "q", None)
-        store.finish(warned, ans)
+        store.finish(ready, warned, ans)
     finally:
         agent_db.close()
     expected = [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric"},

@@ -1,7 +1,8 @@
 """Postgres backend for the agent tools.
 
 Reads only the ``read.*`` views, connected as ``agent_ro``. The match scope is set per transaction
-through ``app.match_ids``, so even a bug in a query cannot reach another match. Each load runs
+through ``app.match_ids``, so a query that forgets its condition still cannot reach another match. It is a guard against
+mistakes: the role may name any match itself, so whoever has its password can read them all. Each load runs
 with a short statement timeout. Data is fetched once per backend instance and cached, because one
 question runs several tools over the same match.
 """

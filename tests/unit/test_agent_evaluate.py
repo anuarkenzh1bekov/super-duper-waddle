@@ -5,9 +5,9 @@ import json
 import pytest
 
 from af_agent.evaluate import load_questions, run_eval
-from af_agent.memory_backend import MemoryBackend
 from af_agent.model import Event
 from af_agent.planner import Agent
+from tests.agent_fakes import MemoryBackend
 from tests.unit.test_agent_planner import plan_json, steps_json
 from tests.unit.test_agent_tools import PERIODS, TYPES
 

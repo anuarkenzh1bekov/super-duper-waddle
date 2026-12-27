@@ -171,10 +171,12 @@ NUMBER_TEXTS = [
     "A couple of shots.", "A pair of shots.", "Every other loss.", "Every third pass.", "A fifth of the passes.",
     "Two sixths.", "Полтора удара.", "В полтора раза.", "Сотня ударов.", "Пара ударов.", "Каждый третий удар.",
     "Бір жарым.", "Ширегі.", "Әр үшінші соққы.",
+    "Zero shots.", "It ended nil to them.", "Ноль ударов.", "Нуля ударов.", "Нулевая доля.", "Нөл соққы.", "Нөлге тең.",
 ]
 FRACTION_TEXTS = [
     "More than half of the passes.", "Two thirds of the passes.", "A third of the passes.", "Rate ½.",
     "Больше половины ударов.", "Одна треть ударов.", "В полтора раза больше.", "В два раза чаще.",
+    "The third of the passes.", "A quarter of the passes.", "Почти треть.", "Две трети.", "Четверть ударов.",
     "Жартысынан көбі.", "Екіге бөлінеді.", "Үштен бірі.",
 ]
 COMPARATIVE_TEXTS = [
@@ -197,6 +199,8 @@ ALLOWED_TEXTS = [
     "Екінші таймда мүмкіндік болды.",
     "Before half-time we pressed.", "We were under pressure and equalised.", "They passed over the top.",
     "Мы играли в ту же игру, а потом устали.", "Но мяч остался у нас.", "Once the ball was lost, they attacked.",
+    "The third shot came late.", "It happened in the third period.", "The last quarter was calm.",
+    "Это было в третьем периоде.", "Третья атака удалась.", "В четвертом эпизоде мяч ушел.",
 ]
 
 
@@ -376,3 +380,34 @@ def test_the_warning_the_text_prompt_names_is_the_one_the_code_gives():
     from af_agent.toolbox import MORE_FOUND
 
     assert "more_found_than_listed" in TEXT_SYSTEM and MORE_FOUND == "more_found_than_listed"
+
+
+@pytest.mark.parametrize("template", [
+    "They lost the ball {{r:$.data.n}} times.", "Theirs: {{r:$.data.n}}.", "Their shots: {{r:$.data.n}}.",
+    "Они потеряли мяч: {{r:$.data.n}}.", "У них {{r:$.data.n}}.", "Их удары: {{r:$.data.n}}.",
+    "Олар: {{r:$.data.n}}.", "Олардың соққылары: {{r:$.data.n}}.",
+])
+def test_a_pronoun_names_the_other_team_too(template):
+    ours = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}}}
+    theirs = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "B"}}, "data": {"n": 40}}}
+    with pytest.raises(VerifyError) as e:
+        render(template, ours, from_model=True, our_side="A")
+    assert e.value.code == "wrong_team"
+    assert "40" in render(template, theirs, from_model=True, our_side="A")
+
+
+@pytest.mark.parametrize("template", ["Потери: всего их было {{r:$.data.n}}.", "Их всего {{r:$.data.n}}.", "Их {{r:$.data.n}}."])
+def test_a_pronoun_that_stands_for_events_names_no_team(template):
+    ours = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}}}
+    assert "40" in render(template, ours, from_model=True, our_side="A")
+
+
+def test_a_count_with_a_field_is_not_called_a_mean():
+    from af_agent.model import EventFilter
+    from af_agent.toolbox import ToolBox
+    from af_agent.wording import plain_results
+
+    box = ToolBox(make())
+    count, mean = (box.aggregate(EventFilter(types=["shot"]), op=op, field="confidence") for op in ("count", "mean"))
+    assert "mean of" not in plain_results({"r": count.as_dict()}, "A")
+    assert "mean of" in plain_results({"r": mean.as_dict()}, "A")

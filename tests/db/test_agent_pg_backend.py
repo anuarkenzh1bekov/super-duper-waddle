@@ -93,7 +93,7 @@ def test_answers_are_stored_with_warnings_and_lost_ones_are_closed(setup, pg):
     _, mid, agent_db = setup
     store = PgStore(agent_db)
     done, lost, fresh = (store.create(mid, "q", None) for _ in range(3))
-    store.finish(done, Answer("answered", kind="descriptive", text="t", text_source="template",
+    store.finish(mid, done, Answer("answered", kind="descriptive", text="t", text_source="template",
                               warnings=[{"code": "step_failed"}]))
     with psycopg.connect(pg(), autocommit=True) as c:
         c.execute("update agent.hypothesis set created_at = now() - interval '10 minutes' where id = any(%s::uuid[])",
@@ -144,7 +144,7 @@ def test_version_follows_attributes_and_periods(setup, pg):
 
 def _same_data(pgb):
     """The memory backend with exactly the rows the Postgres backend reads for this match."""
-    from af_agent.memory_backend import MemoryBackend
+    from tests.agent_fakes import MemoryBackend
 
     mid = pgb.match_id
     metrics = [m for name in pgb.metric_names() for m in pgb.metrics(name["name"], None, None, 100_000)]
@@ -232,8 +232,8 @@ def test_a_closed_question_stays_closed_in_the_database(setup, pg):
     _, mid, agent_db = setup
     store = PgStore(agent_db)
     hid = store.create(mid, "q", None)
-    assert store.fail(hid, "agent_restarted") is True
-    assert store.finish(hid, Answer("answered", kind="descriptive", text="late text")) is False
+    assert store.fail(mid, hid, "agent_restarted") is True
+    assert store.finish(mid, hid, Answer("answered", kind="descriptive", text="late text")) is False
     with psycopg.connect(pg(), autocommit=True) as c:
         status, text = c.execute("select status, answer_text from agent.hypothesis where id=%s", [hid]).fetchone()
     assert status == "failed" and text is None
