@@ -9,9 +9,9 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-import psycopg
 from psycopg.types.json import Jsonb
 
+from af_common.db import Conn
 from af_common.hashing import stable_hash
 from af_common.ids import new_id
 from af_contracts import STAGES, RunOverrides, queue_of
@@ -32,7 +32,7 @@ def gate_error_code(exc: BaseException) -> str | None:
     return GATE_ERRORS.get(state) if state else None
 
 
-def source_fingerprint(conn: psycopg.Connection, match_id: uuid.UUID | str) -> dict[str, Any]:
+def source_fingerprint(conn: Conn, match_id: uuid.UUID | str) -> dict[str, Any]:
     """Identity of the source video for cache keys: not tied to the upload id."""
     rows = conn.execute(
         "select seq_no, size_bytes, coalesce(sha256, etag, '') as ident "
@@ -43,7 +43,7 @@ def source_fingerprint(conn: psycopg.Connection, match_id: uuid.UUID | str) -> d
 
 
 def create_run(
-    conn: psycopg.Connection,
+    conn: Conn,
     *,
     match_id: uuid.UUID | str,
     purpose: str = "production",

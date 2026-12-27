@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from af_common.settings import Settings
 
 log = logging.getLogger("af.s3")
+JOIN_SECONDS = 600
 # the site sends "nosniff", so the stored type is what the browser believes
 CONTENT_TYPES = {".mp4": "video/mp4", ".json": "application/json", ".jpg": "image/jpeg", ".png": "image/png"}
 
@@ -45,9 +46,10 @@ class S3Client:
             config=cfg,
         )
         self._c = boto3.client("s3", endpoint_url=settings.s3_endpoint_url, **common)
-        # joining the parts of a large video can take minutes before the first byte of the answer
-        self._slow = boto3.client("s3", endpoint_url=settings.s3_endpoint_url,
-                                  **{**common, "config": cfg.merge(Config(read_timeout=600))})
+        # Joining the parts of a large video can take minutes before the first byte of the answer. One try only: a second
+        # one would start while the first is still joining, and the caller holds the upload for a limited time.
+        self._slow = boto3.client("s3", endpoint_url=settings.s3_endpoint_url, **{
+            **common, "config": cfg.merge(Config(read_timeout=JOIN_SECONDS, retries={"total_max_attempts": 1}))})
         # presigned URLs must point at an address the client can reach
         self._presign = boto3.client(
             "s3",
@@ -61,15 +63,19 @@ class S3Client:
 
     # --- bucket ---
     def ensure_bucket(self) -> None:
-        """Check the bucket at start. It is created only if it is missing (development, tests): in production the
-        services have no right to create or configure it, that is done by minio-init."""
+        """Check the bucket at start. A missing one is created, which works in development and tests only: in production
+        the services have no right to it, there minio-init does it, and a missing bucket means that it did not run."""
         try:
             self._c.head_bucket(Bucket=self.bucket)
         except ClientError as e:
             if e.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                 raise StorageError(f"no access to the bucket {self.bucket!r}: check AF_S3_ACCESS_KEY, AF_S3_SECRET_KEY"
                                    " and the policies made by minio-init") from e
-            self._c.create_bucket(Bucket=self.bucket)
+            try:
+                self._c.create_bucket(Bucket=self.bucket)
+            except ClientError as refused:
+                raise StorageError(f"there is no bucket {self.bucket!r} and no right to create it: did minio-init"
+                                   " run?") from refused
             self._abort_stale_multiparts()
 
     def _abort_stale_multiparts(self, days: int = 3) -> None:

@@ -17,10 +17,65 @@ from tests.conftest import PG_ADMIN_DSN, ROLE_PASSWORD
 pytestmark = pytest.mark.db
 
 
-@pytest.fixture
-def old_db(tmp_path):
-    """A database at version 0005. Returns its DSN and a function that applies the rest."""
-    for f in sorted(default_migrations_dir().glob("*.sql"))[:5]:
+def test_an_applied_migration_cannot_be_edited(tmp_path):
+    files = sorted(default_migrations_dir().glob("*.sql"))
+    for f in files[:3]:
+        shutil.copy(f, tmp_path)
+    name = f"af_sum_{uuid.uuid4().hex[:8]}"
+    dsn = psycopg.conninfo.make_conninfo(PG_ADMIN_DSN, dbname=name)
+    with psycopg.connect(PG_ADMIN_DSN, autocommit=True) as c:
+        c.execute(f"create database {name}")
+        try:
+            migrate(dsn, migrations_dir=tmp_path)
+            with psycopg.connect(dsn, autocommit=True) as db:  # a database from before the checksums
+                db.execute("alter table public.af_schema_migrations drop column checksum")
+            assert migrate(dsn, migrations_dir=tmp_path) == []
+            edited = tmp_path / files[1].name
+            text = edited.read_text(encoding="utf-8")
+            edited.write_bytes(text.replace("\n", "\r\n").encode())  # another checkout, the same migration
+            assert migrate(dsn, migrations_dir=tmp_path) == []
+            edited.write_text(text + "\nselect 1;\n", encoding="utf-8")
+            shutil.copy(files[3], tmp_path)
+            with pytest.raises(RuntimeError, match=files[1].stem):
+                migrate(dsn, migrations_dir=tmp_path)
+            with psycopg.connect(dsn, autocommit=True) as db:  # and nothing new was applied on top of it
+                assert db.execute("select count(*) from public.af_schema_migrations").fetchone()[0] == 3
+            edited.write_text(text, encoding="utf-8")
+            assert migrate(dsn, migrations_dir=tmp_path) == [files[3].stem]
+        finally:
+            c.execute(f"drop database {name} with (force)")
+
+
+def test_a_changed_view_is_applied_again_and_an_unchanged_one_is_not(tmp_path):
+    versions, repeatable = tmp_path / "versions", tmp_path / "repeatable"
+    shutil.copytree(default_migrations_dir(), versions)
+    shutil.copytree(default_migrations_dir().parent / "repeatable", repeatable)
+    name = f"af_rep_{uuid.uuid4().hex[:8]}"
+    dsn = psycopg.conninfo.make_conninfo(PG_ADMIN_DSN, dbname=name)
+    with psycopg.connect(PG_ADMIN_DSN, autocommit=True) as c:
+        c.execute(f"create database {name}")
+        try:
+            applied = migrate(dsn, migrations_dir=versions)
+            files = [f"repeatable/{p.stem}" for p in sorted(repeatable.glob("*.sql"))]
+            assert files and applied[-len(files):] == files  # after the versions: they use what those create
+            assert migrate(dsn, migrations_dir=versions) == []
+            view = repeatable / "match_context.sql"
+            view.write_text(view.read_text(encoding="utf-8").replace("as processing_allowed", "as processing_allowed, 7 as n"),
+                            encoding="utf-8")
+            assert migrate(dsn, migrations_dir=versions) == ["repeatable/match_context"]
+            assert migrate(dsn, migrations_dir=versions) == []
+            with psycopg.connect(dsn) as db:
+                assert db.execute("select n from read.match_context").description[0].name == "n"
+        finally:
+            c.execute(f"drop database {name} with (force)")
+
+
+@pytest.fixture(params=[5])
+def old_db(request, tmp_path):
+    """A database at an older version (0005 unless a test asks for another one). Returns its DSN and a function that
+    applies the rest."""
+    old = sorted(default_migrations_dir().glob("*.sql"))[:request.param]
+    for f in old:
         shutil.copy(f, tmp_path)
     name = f"af_old_{uuid.uuid4().hex[:8]}"
     passwords = {r: ROLE_PASSWORD for r in LOGIN_ROLES}
@@ -28,7 +83,7 @@ def old_db(tmp_path):
         c.execute(f"create database {name}")
         dsn = psycopg.conninfo.make_conninfo(PG_ADMIN_DSN, dbname=name)
         try:
-            assert migrate(dsn, passwords=passwords, migrations_dir=tmp_path)[-1] == "0005_agent"
+            assert migrate(dsn, passwords=passwords, migrations_dir=tmp_path)[-1] == old[-1].stem
             yield dsn, lambda: migrate(dsn, passwords=passwords)
         finally:
             c.execute(f"drop database {name} with (force)")
@@ -66,3 +121,28 @@ def test_corrections_made_before_the_upgrade_reach_events_and_metrics(old_db):
         assert (first["outcome"], first["x_cm"], value) == ("fail", 700, 50)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("old_db", [7, 11], indirect=True)
+def test_a_database_in_use_keeps_its_runs_and_marks_them_as_synthetic(old_db):
+    """All stages were placeholders before 0012, so everything computed by then was made up."""
+    dsn, upgrade = old_db
+    mid, run = new_id(), new_id()
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("insert into core.match (id, sport, title) values (%s,'football','old match')", [mid])
+        c.execute("insert into core.consent_record (match_id, terms_version, scope, accepted_by, has_minors)"
+                  " values (%s,'v1','{filming,processing}','Coach',true)", [mid])  # the api refused it, but it is history
+        c.execute("insert into perception.run (id, match_id, status, config_hash) values (%s,%s,'succeeded','h')",
+                  [run, mid])
+        c.execute("insert into perception.active_run (match_id, run_id, mode) values (%s,%s,'auto')", [mid, run])
+        sync_registry(c)
+        c.execute("insert into perception.event (run_id, match_id, sport, type_code, t_ms, team_side, x_cm, attrs, confidence)"
+                  " values (%s,%s,'football','pass',1000,'B',700,'{}',0.5)", [run, mid])
+    upgrade()
+    with psycopg.connect(dsn) as c:
+        c.execute("select set_config('app.match_ids', %s, true)", [str(mid)])
+        assert c.execute("select synthetic, pending_recalculation, processing_allowed from read.match_context").fetchone() \
+            == (True, False, True)
+        # a run without any periods still takes the usual direction
+        assert c.execute("select x_att_cm from read.events_effective").fetchone() == (9800,)
+        assert c.execute("select to_regclass('perception.model_version')").fetchone() == (None,)

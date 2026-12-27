@@ -11,15 +11,29 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from af_common.settings import Settings
+
 WILDCARD = "*"
 
+Row = dict[str, Any]
+Conn = psycopg.Connection[Row]
 
-def connect(dsn: str, *, autocommit: bool = False) -> psycopg.Connection:
+
+def one(cur: psycopg.Cursor[Row]) -> Row:
+    """The row of a statement that always returns one (an aggregate, a function, ``insert ... returning``)."""
+    row = cur.fetchone()
+    if row is None:
+        raise LookupError("the statement returned no row")
+    return row
+
+
+def connect(dsn: str, *, autocommit: bool = False) -> Conn:
     return psycopg.connect(dsn, row_factory=dict_row, autocommit=autocommit)
 
 
@@ -32,24 +46,35 @@ def scope_value(match_ids: Iterable[uuid.UUID | str] | str | None) -> str:
     return ",".join(str(m) for m in match_ids)
 
 
-def set_scope(conn: psycopg.Connection, match_ids: Iterable[uuid.UUID | str] | str | None) -> None:
+def set_scope(conn: Conn, match_ids: Iterable[uuid.UUID | str] | str | None) -> None:
     conn.execute("select set_config('app.match_ids', %s, true)", [scope_value(match_ids)])
 
 
 class Database:
     """Thin wrapper around the connection pool."""
 
-    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10) -> None:
-        self._pool = ConnectionPool(
+    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10, statement_timeout_s: float = 0,
+                 lock_timeout_s: float = 0) -> None:
+        """The timeouts apply to every statement of the pool; 0 = none. Without them one stuck query or one forgotten
+        lock holds a connection and a thread for as long as it likes."""
+        self._pool: ConnectionPool[Conn] = ConnectionPool(
             dsn,
             min_size=min_size,
             max_size=max_size,
-            kwargs={"row_factory": dict_row, "connect_timeout": 5},
+            connection_class=psycopg.Connection[Row],
+            kwargs={"row_factory": dict_row, "connect_timeout": 5,
+                    "options": f"-c statement_timeout={int(statement_timeout_s * 1000)}"
+                               f" -c lock_timeout={int(lock_timeout_s * 1000)}"},
             # a connection that died with a restart of the server is replaced before anybody gets it
             check=ConnectionPool.check_connection,
             timeout=5,  # while the database is away a request fails soon instead of holding a thread for long
             open=False,
         )
+
+    @classmethod
+    def of(cls, s: Settings) -> Database:
+        return cls(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max,
+                   statement_timeout_s=s.db_statement_timeout_seconds, lock_timeout_s=s.db_lock_timeout_seconds)
 
     def open(self) -> None:
         self._pool.open(wait=True, timeout=30)
@@ -60,7 +85,7 @@ class Database:
     @contextmanager
     def tx(
         self, scope: Iterable[uuid.UUID | str] | str | None = None
-    ) -> Iterator[psycopg.Connection]:
+    ) -> Iterator[Conn]:
         """Transaction: commit on exit, rollback on exception."""
         with self._pool.connection() as conn:
             if scope is not None:
@@ -69,4 +94,4 @@ class Database:
 
     def check(self) -> bool:
         with self.tx() as conn:
-            return conn.execute("select 1 as ok").fetchone()["ok"] == 1
+            return one(conn.execute("select 1 as ok"))["ok"] == 1

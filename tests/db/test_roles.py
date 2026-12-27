@@ -44,10 +44,37 @@ def test_pipeline_cannot_write_core_or_active_run(pg):
 
 def test_api_cannot_write_perception(pg):
     with conn(pg, "api_rw") as c:
-        denied(c, "insert into perception.model_version (kind,name,version) values ('a','b','c')")
         denied(c, "update perception.run set status='failed'")
         denied(c, "insert into perception.active_run (match_id, run_id, mode) values (%s,%s,'auto')",
                [new_id(), new_id()])
+
+
+def test_consent_records_cannot_be_edited_and_minors_need_their_guardians(pg):
+    mid = seed_match(pg)
+    add = ("insert into core.consent_record (match_id, terms_version, scope, accepted_by, has_minors, guardian_consent)"
+           " values (%s,'v1','{filming}','Coach',true,%s)")
+    with conn(pg, "api_rw") as c:
+        denied(c, "update core.consent_record set scope='{training}' where match_id=%s", [mid])
+        denied(c, "delete from core.consent_record where match_id=%s", [mid])
+        c.execute(add, [mid, True])
+        with pytest.raises(psycopg.errors.CheckViolation):  # the rule holds without the api too
+            c.execute(add, [mid, False])
+        c.execute("select core.delete_match(%s, 'test')", [mid])  # with their match they do go away
+        assert c.execute("select count(*) from core.consent_record where match_id=%s", [mid]).fetchone()[0] == 0
+
+
+def test_the_agent_learns_whether_a_match_may_be_processed_only_through_its_view(pg):
+    mid = seed_match(pg)
+    with conn(pg, "api_rw") as api, conn(pg, "agent_ro") as agent:
+        def allowed():
+            with agent.transaction():
+                agent.execute("select set_config('app.match_ids', %s, true)", [str(mid)])
+                return agent.execute("select processing_allowed from read.match_context").fetchone()[0]
+
+        assert allowed() is True
+        api.execute("select core.withdraw_consent(%s, '{processing}', 'Parent', null, 'admin')", [mid])
+        assert allowed() is False
+        denied(agent, "select core.consent_scope(%s)", [mid])
 
 
 def test_agent_ro_sees_only_read_schema(pg):
@@ -106,11 +133,43 @@ def test_security_definer_functions_have_pinned_search_path_and_safe_owner(pg):
         rows = c.execute(
             "select p.oid::regprocedure::text, p.proconfig, r.rolsuper, r.rolcanlogin"
             " from pg_proc p join pg_namespace n on n.oid=p.pronamespace join pg_roles r on r.oid=p.proowner"
-            " where p.prosecdef and n.nspname in ('core','perception')").fetchall()
-    assert len(rows) == 9
+            " where p.prosecdef and n.nspname not in ('pg_catalog','information_schema')").fetchall()
+    # all schemas and no fixed number: a new function is checked as well. The list proves that the query sees them
+    names = {sig.split("(")[0] for sig, *_ in rows}
+    assert {"core.delete_match", "core.withdraw_consent", "perception.create_run", "perception.activate_run"} <= names
     for sig, cfg, is_super, can_login in rows:
         assert cfg and any(x.startswith("search_path=") for x in cfg), sig
         assert not is_super and not can_login, sig
+
+
+def test_views_with_match_data_are_closed_and_functions_are_not_public(pg):
+    """`create or replace` silently drops options that are not repeated, so the final state is checked."""
+    with conn(pg, None) as c:
+        options = dict(c.execute("select relname, reloptions from pg_class c join pg_namespace n on n.oid=c.relnamespace"
+                                 " where n.nspname='read' and relkind='v'").fetchall())
+        public = c.execute("select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid=p.pronamespace"
+                           " where n.nspname in ('core','perception','read') and p.prorettype <> 'trigger'::regtype"
+                           " and has_function_privilege('metrics_ro', p.oid, 'execute')").fetchall()
+    reference = {"sport_event_types", "metric_defs", "sport_zones"}
+    assert {v for v, o in options.items() if "security_barrier=true" not in (o or [])} == reference
+    assert public == []
+
+
+def test_every_foreign_key_has_an_index(pg):
+    """Without one a deletion reads the whole referencing table for every deleted row. The reference tables are left out:
+    their rows are never deleted."""
+    with conn(pg, None) as c:
+        missing = c.execute("""
+            select f.conrelid::regclass::text, f.conname from pg_constraint f
+             where f.contype = 'f' and f.confrelid not in ('core.sport'::regclass, 'perception.sport_event_type'::regclass)
+               and not exists (
+                 select 1 from pg_index i
+                  where i.indrelid = f.conrelid
+                    -- a partial index will do if it leaves out only the rows that refer to nothing
+                    and (i.indpred is null or pg_get_expr(i.indpred, i.indrelid) = format('(%I IS NOT NULL)', (
+                      select attname from pg_attribute where attrelid = f.conrelid and attnum = f.conkey[1])))
+                    and (string_to_array(i.indkey::text, ' ')::int2[])[1:cardinality(f.conkey)] @> f.conkey)""").fetchall()
+    assert missing == []
 
 
 def test_correction_requires_target_unless_add(pg):

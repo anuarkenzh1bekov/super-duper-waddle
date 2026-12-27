@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import psycopg
 from psycopg.types.json import Jsonb
 
+from af_common.db import Conn
 from af_sports.base import SportManifest
 from af_sports.football import FOOTBALL
 from af_sports.volleyball import VOLLEYBALL
@@ -23,11 +23,16 @@ def all_sports() -> list[SportManifest]:
     return list(_SPORTS.values())
 
 
+def sport_version(code: str) -> str:
+    """Version of one plugin. It is a part of the cache key of every stage that uses the plugin."""
+    return f"{code}@{get_sport(code).version}"
+
+
 def plugin_version() -> str:
-    return ",".join(f"{s.code}@{s.version}" for s in all_sports())
+    return ",".join(sport_version(s.code) for s in all_sports())
 
 
-def sync_registry(conn: psycopg.Connection) -> None:
+def sync_registry(conn: Conn) -> None:
     """Idempotently write reference data into perception.* (the pipeline calls this on startup)."""
     for s in all_sports():
         for e in s.event_types:

@@ -38,6 +38,10 @@ class Engine:
         return self.agent_dbs[0]
 
     def close(self) -> None:
+        # the database is shared by the tests: a run left active would be picked up by the watchdog of the next one
+        with self.db.tx() as conn:
+            conn.execute("select perception.cancel_run(id) from perception.run"
+                         " where status in ('pending', 'running', 'waiting_for_input')")
         for d in (*self.agent_dbs, self.db):
             d.close()
 
@@ -53,7 +57,7 @@ def make_engine(pg, tmp_path, **overrides) -> Engine:
     store = LocalStore(s.artifact_root)
     impls = registry(True)
     queued: list = []
-    disp = Dispatcher(db, store, s, impls, lambda sr, q: queued.append((sr, q)))
+    disp = Dispatcher(db, store, s, impls, lambda sr, q, limit: queued.append((sr, q)))
     return Engine(db, store, s, disp, StageRunner(db, store, s, impls, worker_id="test"), queued)
 
 

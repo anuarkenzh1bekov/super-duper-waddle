@@ -40,3 +40,10 @@ def test_view_filter_functions_are_executable_by_reader_roles():
     flat = " ".join(text.split())
     assert "grant execute on function read.allowed_matches(), read.is_wildcard() to api_rw, agent_ro, eval_rw" in flat
     assert "metrics_ro" not in flat.split("grant execute on function read.allowed_matches()")[1].split(";")[0]
+
+
+def test_sql_of_the_api_lives_in_its_repo_package():
+    root = Path(__file__).parents[2] / "services/api/af_api"
+    files = [f for f in root.rglob("*.py") if f.parent.name != "repo"]
+    assert len(files) > 10
+    assert [f.name for f in files if ".execute(" in f.read_text(encoding="utf-8")] == []

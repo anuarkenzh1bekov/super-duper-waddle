@@ -44,7 +44,7 @@ _STD = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message",
 _SECRETS = [(re.compile(p, re.IGNORECASE), r) for p, r in (
     (r"(/v1/shared/)[^/?\s\"']+", r"\1[redacted]"),
     (r"(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s\"']+", r"\1[redacted]"),
-    (r"(\b[a-z][a-z0-9+.-]*://[^:/\s@]+:)[^@\s/]+@", r"\1[redacted]@"),
+    (r"(\b[a-z][a-z0-9+.-]*://[^:/\s@]*:)[^@\s/]+@", r"\1[redacted]@"),
     (r"(\bpassword\s*=\s*)[^\s,;&\"']+", r"\1[redacted]"),
     (r"(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+", r"\1[redacted]"),
     (r"\bsk-[A-Za-z0-9_-]{6,}", "[redacted-key]"),
@@ -135,7 +135,8 @@ def _hint(e: BaseException) -> str | None:
 
 
 def _chain(e: BaseException) -> list[BaseException]:
-    out, seen = [], {id(e)}
+    out: list[BaseException] = []
+    seen = {id(e)}
     cur = e.__cause__ or (None if e.__suppress_context__ else e.__context__)
     while cur is not None and id(cur) not in seen and len(out) < 6:
         out.append(cur)

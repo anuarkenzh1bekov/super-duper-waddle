@@ -1,14 +1,15 @@
-"""Settings from environment variables (prefix ``AF_``). Secrets are read from env or from files
-(``AF_DATABASE_URL_FILE`` and the like are not needed: docker secrets are mounted and exported to env
-by the entrypoint)."""
+"""Settings of all services from environment variables with the prefix ``AF_``. docker-compose.yml gives every service only
+the variables it needs, and their values come from ``.env`` (see scripts/make_env.py)."""
 
 from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from af_contracts import STAGES
 
 
 class Settings(BaseSettings):
@@ -22,6 +23,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://api_rw@127.0.0.1:5432/actionflow"
     db_pool_min: int = 1
     db_pool_max: int = 10
+    db_statement_timeout_seconds: float = 30.0  # 0 = none; the pipeline writes whole matches and gets more in compose
+    db_lock_timeout_seconds: float = 10.0
 
     # --- S3 (MinIO) ---
     s3_endpoint_url: str | None = None  # internal address
@@ -40,8 +43,9 @@ class Settings(BaseSettings):
     share_session_ttl_seconds: int = 6 * 3600
     share_link_default_days: int = 30
     cookie_name: str = "af_session"
+    share_cookie_name: str = "af_share"  # its own cookie: opening a link must not end the session of the admin
     cookie_secure: bool = True
-    cookie_samesite: str = "strict"
+    cookie_samesite: Literal["lax", "strict", "none"] = "strict"
     frontend_url: str = "http://localhost:5173"
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
@@ -62,9 +66,15 @@ class Settings(BaseSettings):
     stage_max_attempts: int = 3
     stage_retry_base_seconds: float = 5.0  # pause before a retry: base, base*4, ...; 0 = retry at once
     stage_timeout_seconds: float = 2 * 3600.0  # a stage attempt running longer is stopped and counts as a failure
+    stage_timeouts: dict[str, float] = Field(default_factory=dict)  # for single stages, e.g. {"detect": 21600}
     max_active_runs_per_match: int = 3
     artifact_root: str = "s3"  # "s3" or a path to a local folder (for development and tests)
     mock_stages: bool = True  # no models yet: placeholder stages
+    # "ffmpeg" makes the real 720p video of the report; "mock" writes a text file instead of it
+    proxy_stage: Literal["mock", "ffmpeg"] = "mock"
+    failed_run_files_keep_days: int = Field(default=30, ge=0)  # files of failed and canceled runs; 0 = keep forever
+    # files of finished runs that are not shown any more; 0 = keep forever. Such a run can then not be activated again.
+    old_run_files_keep_days: int = Field(default=0, ge=0)
     video_probe: Literal["ffprobe", "mock"] = "ffprobe"  # "mock" accepts any file as a normal 1080p video
     allow_failure_injection: bool = False  # lets the api accept overrides.mock.fail (tests and demos only)
 
@@ -99,6 +109,20 @@ class Settings(BaseSettings):
     agent_service_token: SecretStr = SecretStr("")  # the token itself, used by the api when calling the agent
     agent_url: str = "http://agent:8100"
     agent_call_timeout_seconds: float = 10.0
+
+    @field_validator("stage_timeouts")
+    @classmethod
+    def _known_stages(cls, v: dict[str, float]) -> dict[str, float]:
+        if bad := [k for k, s in v.items() if k not in STAGES or s <= 0]:
+            raise ValueError(f"unknown stage or a limit that is not positive: {', '.join(bad)}")
+        return v
+
+    def stage_timeout(self, stage: str) -> float:
+        return self.stage_timeouts.get(stage, self.stage_timeout_seconds)
+
+    @property
+    def longest_stage_timeout(self) -> float:
+        return max([self.stage_timeout_seconds, *self.stage_timeouts.values()])
 
 
 @lru_cache

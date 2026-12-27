@@ -35,7 +35,6 @@ class RejectCode(StrEnum):
     TOO_SHORT = "too_short"
     RESOLUTION_TOO_LOW = "resolution_too_low"
     TOO_LARGE = "too_large"
-    UNSUPPORTED_CODEC = "unsupported_codec"
 
 
 # Quality warnings (they do not block processing)
