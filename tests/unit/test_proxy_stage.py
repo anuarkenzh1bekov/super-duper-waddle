@@ -2,6 +2,7 @@
 
 import http.server
 import json
+import random
 import shutil
 import subprocess
 import threading
@@ -255,6 +256,25 @@ def test_the_end_does_not_depend_on_what_was_in_the_memory_before(match_files, m
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize("name, args", [
+    ("long.mp4", []), ("parts.mp4", ["-movflags", "frag_keyframe+empty_moov"]), ("long.mkv", []), ("long.ts", []), ("long.avi", [])])
+def test_the_end_of_a_long_video_is_not_where_the_look_at_it_began(site, name, args):
+    """Longer than any limit of the interval: a jump that lands too early must not make the video end there."""
+    make(site.root / name, "-f", "lavfi", "-i", "color=gray:size=160x120:rate=1", "-t", "1500", "-c:v", "libx264",
+         "-preset", "ultrafast", "-g", "2", "-pix_fmt", "yuv420p", *args)
+    found = prober(site).probe({"s3_key": name})
+    assert abs(found["duration_ms"] - 1_500_000) < 2000 and abs(found["end_ms"] - 1_499_000) < 2000, found
+
+
+def test_the_interval_is_named_by_its_times_and_not_by_a_length(monkeypatch):
+    """A length would be counted from the first packet after the jump, and nobody knows where that is."""
+    asked = []
+    monkeypatch.setattr(validate, "run_child", lambda cmd, *, check, on_line: asked.append(cmd[cmd.index("-read_intervals") + 1]))
+    prober(SimpleNamespace(url=None))._last_picture_ms("http://store/v", 5_400_000, 1.4)
+    assert asked == ["5292.400%6001.400"]
+
+
+@needs_ffmpeg
 def test_two_attempts_find_the_same_end_of_a_copy_that_broke_off(tmp_path, match_files):
     name, seen = cut(match_files, "front.mp4", 0.5), []
     for i in range(2):
@@ -281,6 +301,48 @@ def test_only_the_same_finding_twice_speaks_against_the_file():
 ])
 def test_only_an_error_about_the_data_blames_the_file(message, code, file):
     assert validate.blames_the_file(process.ProcessFailed(message, code)) is file
+
+
+@pytest.mark.parametrize("message, outcome", [
+    ("[tls @ 0x5] unexpected eof while reading", ProbeUnavailable), ("Server returned 403 Forbidden", ProbeUnavailable),
+    ("Server returned 4XX Client Error, but not one of 40{0,1,3,4}", ProbeStopped),  # counted: it may be so every time
+    ("Cannot allocate memory", ProbeStopped), ("v: Invalid data found when processing input", Unreadable)])
+def test_an_error_of_the_storage_is_not_taken_for_an_unreadable_file(monkeypatch, message, outcome):
+    def broken(cmd, **kw):
+        raise process.ProcessFailed(message, 1)
+
+    monkeypatch.setattr(validate, "run_child", broken)
+    with pytest.raises(outcome):
+        prober(SimpleNamespace(url=lambda key, ttl: "http://store/v")).probe({"s3_key": "v"})
+
+
+@pytest.mark.parametrize("message, file", [
+    ("[aost#0:0 @ 0x5] Unknown encoder 'libx264'\nError opening output files: Encoder not found", False),
+    ("Error opening output /work/proxy.mp4: Permission denied", False),
+    # pictures that cannot be decoded are passed over, this is not why ffmpeg gave up
+    ("Error submitting packet to decoder: Invalid data found when processing input\nResource temporarily unavailable", False),
+    ("Stream map '' matches no streams.", True)])
+def test_a_fault_of_the_worker_does_not_reject_the_videos(tmp_path, message, file):
+    """It fails the same way for every video, so two attempts that agree prove nothing."""
+    ctx = context(tmp_path, "v.mp4", duration_ms=5000, fps=25.0)
+
+    def broken(*a, **kw):
+        raise process.ProcessFailed(message, 1)
+
+    ctx.run_process = broken
+    with pytest.raises(UnusableVideo if file else process.ProcessFailed):
+        FfmpegProxy(lambda key, ttl: "http://store/v").execute(ctx)
+
+
+@needs_ffmpeg
+def test_a_file_with_noise_instead_of_pictures_cannot_be_converted(tmp_path, match_files):
+    data = bytearray((match_files.root / "front.mp4").read_bytes())
+    start = data.find(b"mdat") + 8
+    data[start:] = random.Random(1).randbytes(len(data) - start)
+    (match_files.root / "noise.mp4").write_bytes(data)
+    with pytest.raises(UnusableVideo) as e:
+        FfmpegProxy(match_files.url).execute(context(tmp_path, "noise.mp4", duration_ms=120_000, fps=25.0))
+    assert e.value.reject_code == RejectCode.UNREADABLE
 
 
 @needs_ffmpeg

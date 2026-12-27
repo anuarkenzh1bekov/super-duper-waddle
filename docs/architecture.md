@@ -127,7 +127,8 @@ the cache key is made of it, and a stage that reads the result of another one fa
 * **A video that fails later.** When the last attempt of the 720p copy fails because of the file, and the attempt before it
   found the same (the same end, or a file that cannot be read), the video is rejected in the same transaction, unless some run
   could be computed from it. The match then takes another video, which starts by itself like the first. After a mix of
-  failures only the run fails, and the video stays.
+  failures only the run fails, and the video stays. The same holds when ffmpeg does not say that the input is bad: a fault of
+  the worker looks the same for every video.
 * **Large stages** save finished chunks and continue from them after a failure.
 * **The first successful run** of a match becomes active by itself, later ones by hand. The report shows the active run.
 * **Files of old runs.** Files of failed and canceled runs are removed after 30 days. Files of runs that are no longer shown stay

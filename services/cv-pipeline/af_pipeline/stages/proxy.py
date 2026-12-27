@@ -16,7 +16,7 @@ from af_common.hashing import canonical_json
 from af_contracts import Gate, RejectCode, WarningCode
 from af_pipeline.process import ProcessFailed
 from af_pipeline.stages.base import PermanentStageError, StageContext, StageImpl, StageResult, UnusableVideo
-from af_pipeline.validate import ENDS_EARLY_MS, SAFE_INPUT, blames_the_file, missing_ms_allowed
+from af_pipeline.validate import ENDS_EARLY_MS, SAFE_INPUT, cannot_be_converted, missing_ms_allowed
 
 HEIGHT = 720
 MAX_FPS = 30
@@ -39,7 +39,7 @@ def command(url: str, out: Path, fps: float) -> list[str]:
 
 class FfmpegProxy(StageImpl):
     name = "proxy"
-    version = "ffmpeg-1"
+    version = "ffmpeg-2"  # 2: the real length of a video that ends early
     config_keys = ("analysis_fps",)
     synthetic = False
 
@@ -69,7 +69,7 @@ class FfmpegProxy(StageImpl):
             ctx.run_process(command(self.source_url(asset["s3_key"], ttl), out, float(asset.get("fps") or 0)), on_line=on_line)
         except ProcessFailed as e:
             self._ask_storage(ctx, asset["s3_key"])
-            if blames_the_file(e):
+            if cannot_be_converted(e):
                 raise UnusableVideo(str(e), RejectCode.UNREADABLE) from e
             raise
         missing = expected - done

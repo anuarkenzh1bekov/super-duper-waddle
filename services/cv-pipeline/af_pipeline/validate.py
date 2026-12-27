@@ -51,8 +51,12 @@ SAFE_INPUT = ("-protocol_whitelist", "https,http,tcp,tls,crypto",
 _REFUSED = re.compile(r"HTTP error|Server returned", re.IGNORECASE)  # the storage answered, but not with the file
 _NO_MEMORY = re.compile(r"Cannot allocate memory", re.IGNORECASE)
 _NO_SPACE = re.compile(r"No space left on device", re.IGNORECASE)
-# The storage refuses a range behind the last byte with 416. ffprobe names only 400, 401, 403 and 404, any other is "4XX".
 _PROTOCOL = re.compile(r"\[(?:tcp|tls|https?) @")  # said by the part of ffmpeg that talks to the storage
+# How ffmpeg 7.1 ends when it cannot open the input or finds no picture in it, and its exit code when most pictures cannot be
+# decoded (-max_error_rate).
+_BAD_INPUT = re.compile(r"Error opening input(?: files)?: Invalid data|matches no streams", re.IGNORECASE)
+_BAD_PICTURES = 69
+# The storage refuses a range behind the last byte with 416. ffprobe names only 400, 401, 403 and 404, any other is "4XX".
 _PAST_THE_END = re.compile(r"HTTP error 416|Server returned 4XX", re.IGNORECASE)
 
 _TAG_TIME = re.compile(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)")
@@ -63,10 +67,19 @@ def missing_ms_allowed(expected_ms: int) -> int:
     return max(5_000, expected_ms // 50)
 
 
+def _storage_failed(e: ProcessFailed) -> bool:
+    return e.network or any(p.search(str(e)) for p in (_REFUSED, _PROTOCOL))
+
+
 def blames_the_file(e: ProcessFailed) -> bool:
-    """Whether ffmpeg or ffprobe gave up because of the file it read, and not because of the storage or the worker."""
-    return (e.returncode > 0 and not e.network
-            and not any(p.search(str(e)) for p in (_REFUSED, _PROTOCOL, _NO_MEMORY, _NO_SPACE)))
+    """Whether ffprobe gave up because of the file it read, and not because of the storage or the worker."""
+    return e.returncode > 0 and not _storage_failed(e) and not any(p.search(str(e)) for p in (_NO_MEMORY, _NO_SPACE))
+
+
+def cannot_be_converted(e: ProcessFailed) -> bool:
+    """The same for ffmpeg, which also writes: a missing encoder or a folder it may not use fails the same way for every video,
+    and would reject them all. So here the message has to speak about the input."""
+    return blames_the_file(e) and (e.returncode == _BAD_PICTURES or bool(_BAD_INPUT.search(str(e))))
 
 
 class Unreadable(Exception):
@@ -152,7 +165,10 @@ class FfprobeProber:
             self._ffprobe(url, "-print_format", "json", "-show_streams", "-show_format", on_line=out.append,
                           timeout=self.timeout)
         except ProcessFailed as e:
-            if e.network or _REFUSED.search(str(e)):
+            if not e.network and _PAST_THE_END.search(str(e)):
+                # the header points behind the last byte, or the storage has too much to do: tried again, but not for ever
+                raise ProbeStopped(f"the storage refused a part of the file: {e}") from e
+            if _storage_failed(e):
                 raise ProbeUnavailable(f"ffprobe could not download the file: {e}") from e
             if not blames_the_file(e):
                 raise ProbeStopped(f"ffprobe was stopped: {e}") from e
@@ -198,15 +214,16 @@ class FfprobeProber:
         allowed_s = missing_ms_allowed(expected_ms) / 1000
         since = max(0.0, start_s + expected_ms / 1000 - allowed_s - 1)
         # The end is named, although the file ends long before it: without one ffprobe 7.1 looks at memory it has not set, and
-        # says from time to time that a whole video has nothing there. The key picture before "since" may be minutes away.
-        interval = f"{since:.3f}%+{allowed_s + 600:.0f}"
+        # says from time to time that a whole video has nothing there. It is a time and not a length ("%+600"): a length is
+        # counted from the first packet after the jump, which may land far before "since".
+        interval = f"{since:.3f}%{start_s + expected_ms / 1000 + 600:.3f}"
         try:
             self._ffprobe(url, "-select_streams", "V:0", "-read_intervals", interval, "-show_entries",
                           "packet=pts_time,dts_time", "-of", "csv=p=0", on_line=on_line, timeout=self.end_timeout)
         except ProcessFailed as e:
             if _PAST_THE_END.search(str(e)):  # the index points behind the last byte of the file
                 return 0
-            if e.network or _REFUSED.search(str(e)):
+            if _storage_failed(e):
                 raise ProbeUnavailable(f"ffprobe could not download the file: {e}") from e
             log.info("the end of the video cannot be looked at, the file is accepted by its header: %s", e)
             return None
