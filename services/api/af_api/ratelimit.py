@@ -106,8 +106,10 @@ def limited(retry_after: float) -> ApiError:
 
 def enforce(request: Request, key: str, limit: int, window_s: float) -> None:
     s = request.app.state.settings
-    if not s.rate_limit_enabled:
+    counted = request.scope.setdefault("af_counted", set())  # a request that is repeated after a deadlock counts once
+    if not s.rate_limit_enabled or key in counted:
         return
+    counted.add(key)
     wait = request.app.state.limiter.check(key, limit, window_s)
     if wait:
         raise limited(wait)

@@ -1,5 +1,6 @@
 """API: requests that are sent again, lists in parts, two requests for one thing, and event streams."""
 
+import asyncio
 import threading
 import time
 import uuid
@@ -9,6 +10,7 @@ import pytest
 from pydantic import SecretStr
 
 from af_api.agent_client import AgentBusy, AgentUnavailable
+from af_api.repo import matches as matches_repo
 from af_api.repo import runs as runs_repo
 from af_api.routes import runs as runs_module
 from af_common.db import Database
@@ -276,6 +278,71 @@ def test_one_visitor_cannot_open_streams_without_end(env, monkeypatch):
     assert codes == [200] * 3 and not hub.open
     watch(env.client)  # the places are free again
     assert codes[-1] == 200
+
+
+def test_streams_that_are_opened_together_see_each_other(env, monkeypatch):
+    monkeypatch.setattr(runs_module, "SSE_PER_VISITOR", 2)
+    monkeypatch.setattr(runs_module, "SSE_WAIT_S", 0.05)
+    monkeypatch.setattr(runs_module, "SSE_MAX_S", 1)
+    real, together, codes = runs_repo.one_snapshot, threading.Barrier(6), []
+
+    def slow(conn):  # all requests are there before the first of them has started its stream
+        time.sleep(0.4)
+        real(conn)
+
+    monkeypatch.setattr(runs_repo, "one_snapshot", slow)
+    url = f"/v1/runs/{new_run(env.eng, seed_match(env.pg))}/events"
+
+    def watch():
+        together.wait(5)
+        with env.client.stream("GET", url) as r:
+            codes.append(r.status_code)
+            r.read()
+
+    threads = [threading.Thread(target=watch) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert sorted(codes) == [200, 200, 429, 429, 429, 429]
+    for _ in range(3):  # a run that does not exist gives its place back
+        assert env.client.get(f"/v1/runs/{uuid.uuid4()}/events").status_code == 404
+    assert not env.app.state.run_hub.open
+
+
+def test_a_client_that_leaves_before_the_first_line_gives_its_place_back():
+    hub = runs_module.RunEventHub(None)
+    leave = hub.enter("somebody")
+    assert hub.open == {"somebody": 1}
+
+    async def lines():
+        yield "never"
+
+    async def gone(*a):
+        raise OSError("the client is gone")
+
+    with pytest.raises(BaseException):  # noqa: B017 - which one is up to the framework
+        asyncio.run(runs_module._Stream(lines(), leave)({"type": "http", "asgi": {"spec_version": "2.4"}}, gone, gone))
+    assert not hub.open
+    leave()
+    assert not hub.open
+
+
+def test_a_request_that_is_repeated_counts_once(env, monkeypatch):
+    env.settings.rate_limit_enabled, env.settings.rate_limit_uploads_per_hour = True, 1
+    mid = new_match(env)
+    real, calls = matches_repo.lock_for_write, []
+
+    def lock(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise psycopg.errors.DeadlockDetected("the database chose this one")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(matches_repo, "lock_for_write", lock)
+    body = {"filename": "a.mp4", "size_bytes": 1000}
+    assert env.client.post(f"/v1/matches/{mid}/uploads", json=body).status_code == 201 and len(calls) == 2
+    assert env.client.post(f"/v1/matches/{mid}/uploads", json=body).status_code == 429
 
 
 def test_the_answers_of_the_list_of_streams_do_not_hold_a_connection(env):

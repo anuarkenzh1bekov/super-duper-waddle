@@ -205,10 +205,10 @@ class Dispatcher:
             impl = self.impls[stage]
             ops = impl.build_db_ops(run, match, stored_files(self.store, hit["artifact_prefix"])) \
                 if impl.db_outputs else None
-        except Exception as e:  # a file that vanished is not an outage: it is computed again
-            if not is_missing(e):
+        except Exception as e:  # a file that vanished or is refused is not an outage: the stage is computed again
+            if not is_missing(e) and (outage.is_outage(e) or not isinstance(e, ClientError)):
                 raise
-            log.warning("a cached file vanished while it was read, the stage is computed again",
+            log.warning("a cached file cannot be read, the stage is computed again: %s", e,
                         extra={"stage": stage, "prefix": hit["artifact_prefix"]})
             return _Replay(hit, usable=False)
         return _Replay(hit, usable=True, ops=ops)

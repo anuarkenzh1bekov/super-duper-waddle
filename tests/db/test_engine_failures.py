@@ -14,8 +14,7 @@ from af_pipeline import scheduler
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import StageResult
 from af_pipeline.validate import MockProber, ProbeStopped, ProbeUnavailable, validate_asset
-from af_pipeline.watchdog import sweep
-from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
+from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses, sweep
 
 pytestmark = pytest.mark.db
 

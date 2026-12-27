@@ -6,12 +6,14 @@ import logging
 import time
 import uuid
 from collections import Counter
+from collections.abc import AsyncIterator, Callable
 from itertools import combinations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
+from starlette.types import Receive, Scope, Send
 
 from af_api import schemas
 from af_api.errors import ApiError
@@ -239,6 +241,17 @@ class RunEventHub:
     def full(self, visitor: str) -> bool:
         return self.open[visitor] >= SSE_PER_VISITOR or self.open.total() >= SSE_TOTAL
 
+    def enter(self, visitor: str) -> Callable[[], None]:
+        """Takes a place for a stream; the answer gives it back, once, however often it is called."""
+        self.open[visitor] += 1
+        taken = [visitor]
+
+        def leave() -> None:
+            if taken:
+                self.open[taken.pop()] -= 1
+                self.open += Counter()  # forgets the visitors who have none left
+        return leave
+
     def subscribe(self, run_id: uuid.UUID) -> asyncio.Event:
         loop = asyncio.get_running_loop()
         if self._task is None or self._task.done() or self._task.get_loop() is not loop:
@@ -254,6 +267,21 @@ class RunEventHub:
             if not subs:
                 del self._subs[run_id]
                 self._seen.pop(run_id, None)
+
+
+class _Stream(StreamingResponse):
+    """Gives its place back also when the client goes away before the first line: then the generator never starts, and
+    nothing in it is executed."""
+
+    def __init__(self, lines: AsyncIterator[str], leave: Callable[[], None]) -> None:
+        super().__init__(lines, media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        self._leave = leave
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._leave()
 
 
 # how a run is made: failed attempts, warnings, manual input. A guest gets the progress and the status
@@ -290,6 +318,7 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
     db, hub, visitor = request.app.state.db, _hub(request), f"{p.subject} {client_ip(request)}"
     if hub.full(visitor):
         raise limited(SSE_RECHECK_S)
+    leave = hub.enter(visitor)  # before anything is awaited: requests that come together must see each other
     last_id = _last_event_id(request)
     guest = not p.is_admin
 
@@ -314,7 +343,11 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
         now_p = resolve_principal(request)
         return now_p is not None and now_p.can_access(snap["run"]["match_id"]) and (guest or now_p.is_admin)
 
-    snap = await asyncio.to_thread(check_and_snapshot)  # 404 before the stream starts
+    try:
+        snap = await asyncio.to_thread(check_and_snapshot)  # 404 before the stream starts
+    except BaseException:
+        leave()
+        raise
 
     async def gen():
         cursor = last_id if last_id is not None else snap["last_event_id"]
@@ -323,7 +356,6 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
             if snap["run"]["status"] in TERMINAL_RUN_STATUSES:
                 return
         ev = hub.subscribe(run_id)
-        hub.open[visitor] += 1
         opened = checked = last_ping = time.monotonic()
         try:
             while time.monotonic() - opened < SSE_MAX_S:
@@ -359,8 +391,5 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
                         extra={"run_id": str(run_id), "last_event_id": cursor})
         finally:
             hub.unsubscribe(run_id, ev)
-            hub.open[visitor] -= 1
-            hub.open += Counter()  # forgets the visitors who have none left
 
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return _Stream(gen(), leave)

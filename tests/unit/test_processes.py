@@ -182,6 +182,79 @@ def test_messages_of_the_real_ffprobe_are_understood():
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
 
 
+def test_a_storage_that_goes_silent_does_not_hold_ffmpeg(monkeypatch):
+    """Seen on the real stack: MinIO was stopped while ffmpeg was reading, the connection stayed open, and the stage waited for
+    the next byte until its limit of two hours. Checked on the arguments, because this machine may have no ffmpeg."""
+    from pathlib import Path
+
+    from af_pipeline.stages.proxy import command
+    from af_pipeline.validate import FfprobeProber
+
+    seen = ffprobe_says(monkeypatch, "[in#0 @ 0x1] Error opening input: Connection timed out")
+    with pytest.raises(Exception, match="could not download"):  # the network, not the file
+        FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
+    ffmpeg = command("http://store/v", Path("out.mp4"), 25.0)
+    for cmd, address in ((ffmpeg, ffmpeg.index("-i")), (seen[0], len(seen[0]) - 1)):
+        at = cmd.index("-rw_timeout")
+        assert at < address  # an option of the input
+        assert 5e6 <= int(cmd[at + 1]) <= FfprobeProber(FakeS3({})).timeout * 1e6 / 2  # reported before the check itself is stopped
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed here; it is part of the image")
+def test_ffmpeg_goes_on_when_a_silent_storage_answers_again(tmp_path):
+    from af_pipeline.stages.proxy import command
+
+    source = tmp_path / "in.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-t", "20", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-crf", "10", str(source)], check=True)
+    data, asked, stop = source.read_bytes(), [], threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            start = int(self.headers.get("Range", "bytes=0-").removeprefix("bytes=").split("-")[0])
+            asked.append(start)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            self.send_header("Content-Length", str(len(data) - start))
+            self.end_headers()
+            if len(asked) == 1:  # half of the file, then nothing, and the connection stays open
+                self.wfile.write(data[:len(data) // 2])
+                stop.wait(30)
+            else:
+                self.wfile.write(data[start:])
+
+        def log_message(self, *a):
+            pass
+
+    store = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=store.serve_forever, daemon=True).start()
+    cmd = command(f"http://127.0.0.1:{store.server_address[1]}/v", tmp_path / "out.mp4", 25.0)
+    cmd[cmd.index("-rw_timeout") + 1] = "1000000"
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    finally:
+        stop.set()
+        store.shutdown()
+        store.server_close()
+    assert done.returncode == 0, done.stderr
+    reached = [int(line.split("=")[1]) for line in done.stdout.splitlines() if line.startswith("out_time_us=") and line[12:].isdigit()]
+    assert len(asked) > 1 and reached[-1] >= 19_000_000  # the whole video and not only the half that came at first
+
+
+def test_a_missing_ffprobe_is_not_the_fault_of_the_file(tmp_path, monkeypatch):
+    """The program is started by setpriv where there is one, and then it is setpriv that does not find it."""
+    from af_pipeline.process import run_child
+    from af_pipeline.validate import FfprobeProber, ProbeUnavailable
+
+    with pytest.raises(FileNotFoundError):
+        run_child(["a-program-that-is-not-installed"], check=lambda: None)
+    if setpriv := shutil.which("setpriv"):
+        (tmp_path / "setpriv").symlink_to(setpriv)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(ProbeUnavailable, match="did not start"):
+        FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
+
+
 def test_ffprobe_opens_only_real_containers(monkeypatch):
     """Checked on the arguments, because this machine may have no ffprobe."""
     from af_pipeline.validate import FfprobeProber

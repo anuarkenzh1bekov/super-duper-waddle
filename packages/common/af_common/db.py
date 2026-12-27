@@ -63,11 +63,16 @@ class Database:
             max_size=max_size,
             connection_class=psycopg.Connection[Row],
             kwargs={"row_factory": dict_row, "connect_timeout": 5,
+                    # a server whose host is gone does not close the connection: without this a query waits two hours for it
+                    "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
                     "options": f"-c statement_timeout={int(statement_timeout_s * 1000)}"
                                f" -c lock_timeout={int(lock_timeout_s * 1000)}"},
             # a connection that died with a restart of the server is replaced before anybody gets it
             check=ConnectionPool.check_connection,
             timeout=5,  # while the database is away a request fails soon instead of holding a thread for long
+            # The pool doubles the pause between its attempts to connect. After an outage of ten minutes it would sleep for minutes
+            # more, and with it the heartbeat of a worker. Given up early, the next request starts a new attempt.
+            reconnect_timeout=10,
             open=False,
         )
 

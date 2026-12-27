@@ -6,7 +6,7 @@ import uuid
 
 import psycopg
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from af_common.db import one
 from af_pipeline import derived, outage, retention
@@ -14,8 +14,8 @@ from af_pipeline import runner as runner_mod
 from af_pipeline.outbox import process_outbox
 from af_pipeline.process import ProcessFailed
 from af_pipeline.stages.base import PermanentStageError
-from af_pipeline.watchdog import sweep
-from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
+from af_pipeline.watchdog import Watchdog
+from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses, sweep
 
 pytestmark = pytest.mark.db
 
@@ -269,22 +269,126 @@ def test_a_heartbeat_of_an_old_attempt_does_not_keep_the_new_one_alive(pg, make)
     assert row(eng, "select heartbeat_at < now() - interval '50 minutes' as old from perception.stage_run where id=%s", sr["id"])["old"]
 
 
-def test_a_restart_of_the_database_is_not_the_death_of_the_workers(pg, make):
-    """No heartbeat can be written while the database is away. All workers would be taken for dead when it is back."""
-    first = make()
-    age = row(first, "select extract(epoch from now() - pg_postmaster_start_time())::float as s")["s"]
-    outcomes = {}
-    for name, timeout in (("just started", age + 100), ("running for long", age / 2)):
-        eng = make(heartbeat_timeout_seconds=timeout)
-        rid = new_run(eng, seed_match(pg))
-        eng.disp.tick()
-        sr, _ = eng.runner._claim(stage_run_id(eng, rid, "probe"))
+def silent_stage(pg, make, seconds, **kw):
+    eng = make(heartbeat_timeout_seconds=100, **kw)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr, _ = eng.runner._claim(stage_run_id(eng, rid, "probe"))
+
+    def last_heartbeat(ago):
         with eng.db.tx() as conn:
-            conn.execute("update perception.stage_run set heartbeat_at = now() - make_interval(secs => %s) where id=%s",
-                         [age + 200, sr["id"]])
-        sweep(eng.db, eng.settings)
-        outcomes[name] = stage_row(eng, rid, "probe")["status"]
-    assert outcomes == {"just started": "running", "running for long": "pending"}
+            conn.execute("update perception.stage_run set heartbeat_at = now() - make_interval(secs => %s) where id=%s", [ago, sr["id"]])
+    last_heartbeat(seconds)
+    return eng, rid, last_heartbeat
+
+
+def test_the_watchdog_believes_only_the_silence_it_has_seen_itself(pg, make):
+    """No heartbeat can be written while the database is away. All workers would be taken for dead when it is back."""
+    eng, rid, last_heartbeat = silent_stage(pg, make, 5000)
+    now = [0.0]
+    dog = Watchdog(eng.db, eng.settings, clock=lambda: now[0])
+
+    def status_at(t):
+        now[0] = t
+        dog.sweep()
+        return stage_row(eng, rid, "probe")["status"]
+
+    assert [status_at(0), status_at(49)] == ["running", "running"]
+    last_heartbeat(4000)  # the worker was only late: the watch begins again
+    assert [status_at(60), status_at(109)] == ["running", "running"]
+    real, eng.db.tx = eng.db.tx, storage_away  # the database is away once more, and nobody can report
+    with pytest.raises(EndpointConnectionError):
+        dog.sweep()
+    eng.db.tx = real
+    assert [status_at(111), status_at(160)] == ["running", "running"]
+    assert status_at(161) == "pending"
+    assert stage_row(eng, rid, "probe")["error"]["type"] == "WorkerLost"
+
+
+def test_a_dead_worker_is_noticed_when_the_timeout_ends_and_not_later(pg, make):
+    eng, rid, _ = silent_stage(pg, make, 55)
+    now = [0.0]
+    dog = Watchdog(eng.db, eng.settings, clock=lambda: now[0])
+    dog.sweep()
+    assert stage_row(eng, rid, "probe")["status"] == "running"  # 55 of 100 seconds: not dead, but watched already
+    now[0] = 50
+    dog.settings = eng.settings.model_copy(update={"heartbeat_timeout_seconds": 50})  # instead of waiting for 50 seconds
+    assert dog.sweep()["requeued_running"] == 1
+
+
+def test_a_worker_that_was_lost_starts_the_clock_of_the_outages_again(pg, make):
+    eng, rid, _ = silent_stage(pg, make, 5000)
+    with eng.db.tx() as conn:
+        conn.execute("update perception.stage_run set outages=4, first_outage_at=now()-interval '40 minutes' where run_id=%s and stage='probe'",
+                     [rid])
+    assert sweep(eng.db, eng.settings)["requeued_running"] == 1
+    r = stage_row(eng, rid, "probe")
+    assert (r["failures"], r["outages"], r["first_outage_at"]) == (1, 0, None)
+
+
+def test_a_living_worker_keeps_its_stage_and_its_result_through_an_outage(pg, make):
+    """The real threads: the database goes away while the result is saved, for longer than a worker may be silent."""
+    eng = make(heartbeat_interval_seconds=0.05, heartbeat_timeout_seconds=0.6)
+    watcher = make(heartbeat_timeout_seconds=0.6)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr = stage_run_id(eng, rid, "probe")
+    away, real, impl = threading.Event(), eng.db.tx, eng.runner.impls["probe"]
+    calls, stop, errors = [], threading.Event(), []
+
+    def tx(*a, **kw):
+        if away.is_set():
+            raise psycopg.OperationalError("connection refused")
+        return real(*a, **kw)
+
+    def execute(ctx):
+        calls.append(ctx.attempt)
+        result = type(impl).execute(impl, ctx)
+        away.set()
+        threading.Timer(1.5, away.clear).start()
+        return result
+
+    dog = Watchdog(watcher.db, watcher.settings)
+    dog.db = type("Db", (), {"tx": staticmethod(tx)})()  # the scheduler has lost the same database
+
+    def watch():
+        while not stop.wait(0.05):
+            try:
+                dog.sweep()
+            except psycopg.OperationalError:
+                errors.append(1)
+
+    t = threading.Thread(target=watch)
+    eng.db.tx, impl.execute = tx, execute
+    t.start()
+    try:
+        assert eng.runner.run_stage(sr) == "succeeded"
+    finally:
+        stop.set()
+        t.join(5)
+        eng.db.tx = real
+        del impl.execute
+    r = stage_row(eng, rid, "probe")
+    assert (r["status"], r["attempt"], r["failures"], calls) == ("succeeded", 1, 0, [1]) and errors
+
+
+def test_a_refused_file_of_the_cache_is_computed_again(pg, make, monkeypatch):
+    """The storage answered, so waiting for half an hour would not help."""
+    eng = make()
+    mid = seed_match(pg)
+    assert drive(eng, new_run(eng, mid)) == "succeeded"
+    real, refused = eng.store.list, []
+
+    def listing(prefix):
+        if "/detect/" in prefix and not refused:
+            refused.append(prefix)
+            raise ClientError({"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "ListObjectsV2")
+        return real(prefix)
+
+    monkeypatch.setattr(eng.store, "list", listing)
+    second = new_run(eng, mid)
+    assert drive(eng, second) == "succeeded" and refused
+    assert [stage_row(eng, second, s)["attempt"] for s in ("detect", "calibrate")] == [1, 0]  # the others come from the cache
 
 
 # ------------------------------------------------------------------ the end of a run and other work on its match
@@ -453,3 +557,17 @@ def test_what_counts_as_an_outage():
           MemoryError(), ProcessFailed("ffmpeg exited", 1), wrapped(ValueError("x"))]
     assert [outage.is_outage(e) for e in yes] == [True] * len(yes)
     assert [outage.is_outage(e) for e in no] == [False] * len(no)
+
+
+def test_a_database_that_vanished_without_a_word_is_noticed(pg):
+    """The system would ask a silent connection for the first time after two hours; a worker would wait that long for an answer."""
+    from af_common.db import Database
+
+    db = Database(pg("pipeline_rw"))
+    db.open()
+    try:
+        with db._pool.connection() as conn:
+            p = conn.info.get_parameters()
+            assert int(p["keepalives_idle"]) + int(p["keepalives_interval"]) * int(p["keepalives_count"]) <= 60
+    finally:
+        db.close()

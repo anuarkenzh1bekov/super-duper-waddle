@@ -88,6 +88,8 @@ def run_child(cmd: list[str], *, check: Callable[[], None], on_line: Callable[[s
             t.join(timeout=KILL_WAIT_SECONDS)
     if proc.returncode != 0:
         tail = redact(" | ".join(line.strip() for line in err_tail if line.strip()))  # before the cut: ffmpeg repeats addresses
+        if guard and proc.returncode in (126, 127) and tail.startswith("setpriv:"):  # what Popen says without the guard
+            raise FileNotFoundError(f"{cmd[0]} cannot be started: {tail[-400:]}")
         raise ProcessFailed(f"{os.path.basename(cmd[0])} exited with code {proc.returncode}: {tail[-400:]}", proc.returncode,
                             network=bool(_NETWORK.search(tail)))
 

@@ -9,10 +9,9 @@ from af_common.runs import create_run
 from af_contracts import STAGES
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import Fenced, StageResult
-from af_pipeline.watchdog import sweep
 from af_sports import get_sport
 from af_sports import registry as sports
-from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
+from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses, sweep
 
 pytestmark = pytest.mark.db
 

@@ -14,6 +14,7 @@ from af_pipeline.dispatcher import Dispatcher
 from af_pipeline.runner import StageRunner
 from af_pipeline.stages import registry
 from af_pipeline.store import LocalStore
+from af_pipeline.watchdog import Watchdog
 from af_sports import plugin_version, sync_registry
 
 TERMINAL = ("succeeded", "failed", "canceled")
@@ -118,3 +119,13 @@ def stage_run_id(eng: Engine, run_id, stage: str) -> str:
     with eng.db.tx() as conn:
         return str(conn.execute("select id from perception.stage_run where run_id=%s and stage=%s",
                                 [run_id, stage]).fetchone()["id"])
+
+
+def sweep(db: Database, settings: Settings) -> dict[str, int]:
+    """What the watchdog does with stages that stay silent while it watches them for as long as it has to."""
+    now = [0.0]
+    dog = Watchdog(db, settings, clock=lambda: now[0])
+    first = dog.sweep()
+    now[0] += settings.heartbeat_timeout_seconds
+    second = dog.sweep()
+    return {k: first[k] + second[k] for k in first}

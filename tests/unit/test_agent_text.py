@@ -201,7 +201,35 @@ ALLOWED_TEXTS = [
     "Мы играли в ту же игру, а потом устали.", "Но мяч остался у нас.", "Once the ball was lost, they attacked.",
     "The third shot came late.", "It happened in the third period.", "The last quarter was calm.",
     "Это было в третьем периоде.", "Третья атака удалась.", "В четвертом эпизоде мяч ушел.",
+    "В третьей четверти мы забили.", "В последней четверти было тихо.", "Третью четверть мы отдали.", "Our third-quarter press worked.",
+    "The fifth set was long.", "В пятой партии мы устали.", "Соңғы ширекте тыныш болды.", "Үшінші ширекте шабуыл болды.",
 ]
+
+
+@pytest.mark.parametrize("template", [
+    "We scored in the tenth minute.", "The fifteenth attack worked.", "The twentieth pass was lost.", "В десятой минуте мы прессовали.",
+    "Двадцатая атака удалась.", "Шестой удар был точным.", "Восьмая минута была тихой.", "Оныншы минутта соқтық.",
+    "Он бесінші минутта соқтық.", "Четверть ударов была точной.", "Ширегі ғана дәл болды.",
+])
+def test_ordinals_that_somebody_must_have_counted_are_numbers(template):
+    with pytest.raises(VerifyError) as e:
+        render(template, {}, from_model=True)
+    assert e.value.code == "bare_number", template
+
+
+@pytest.mark.parametrize("template, refused", [
+    ("Team a had {{r:$.data.n}} shots.", False), ("Team b had {{r:$.data.n}} shots.", True), ("side b: {{r:$.data.n}}.", True),
+    ("Команда b: {{r:$.data.n}}.", True), ("TEAM B: {{r:$.data.n}}.", True),
+    ("It gave the team a lift, {{r:$.data.n}} in all.", False), ("Команда в атаке: {{r:$.data.n}}.", False),
+])
+def test_a_team_in_small_letters_is_a_team_and_an_article_is_not(template, refused):
+    results = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}}}
+    if not refused:
+        assert "40" in render(template, results, from_model=True)
+        return
+    with pytest.raises(VerifyError) as e:
+        render(template, results, from_model=True)
+    assert e.value.code == "wrong_team"
 
 
 @pytest.mark.parametrize("template", NUMBER_TEXTS)

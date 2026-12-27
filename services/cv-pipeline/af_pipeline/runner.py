@@ -207,9 +207,9 @@ class StageRunner:
     def _save(self, write: Callable[[Conn], str]) -> str:
         """Run the transaction that saves the outcome of an attempt, again if the database is away or chose it as the victim of
         a deadlock: the work of an hour must not be lost because of that. ``write`` may run after a commit whose answer was
-        lost, so it has to recognize its own result. The time is shorter than the heartbeat timeout: after that the stage
-        belongs to somebody else anyway."""
-        deadline = time.monotonic() + 0.75 * self.settings.heartbeat_timeout_seconds
+        lost, so it has to recognize its own result. The stage stays with this worker while the database is away (see
+        watchdog), so an outage is waited out as long as everywhere else."""
+        deadline = time.monotonic() + outage.LIMIT_SECONDS
         pause = 0.2
         while True:
             try:

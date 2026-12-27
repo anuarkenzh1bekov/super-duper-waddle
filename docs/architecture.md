@@ -89,17 +89,19 @@ the cache key is made of it, and a stage that reads the result of another one fa
   and commits with a compare-and-set on that number. A worker that was considered dead and comes back cannot commit. When the
   commit is interrupted (a deadlock, a lost connection), only the commit is repeated and not the work; a result that was saved
   although the answer was lost is recognized. Files of a failed attempt are removed. A worker that was killed cannot do that; what it leaves goes with the files of the run.
-* **Heartbeat.** A stage without a heartbeat for a minute goes back to work. After 3 failures the stage and the run fail; an
+* **Heartbeat.** A stage without a heartbeat for a minute goes back to work, if the watchdog has seen its silence for half of that
+  time while the database answered. So nobody is taken for dead because of an outage. After 3 failures the stage and the run fail; an
   error that a retry cannot fix fails at once. Pauses between attempts grow. An error of memory is counted separately
   (`resource_failures`), so that a stage can take a smaller batch next time.
 * **Time limits.** A stage has 2 hours or its own limit from `AF_STAGE_TIMEOUTS`. The limit is written to the attempt when it
   starts, and the heartbeat and the watchdog read it there. The stage is asked to stop first; then come the soft and the hard
   limit of Celery and the watchdog. A result that is late is still accepted while its attempt is the current one.
 * **Outages** (`outage.py`). When the database or the storage does not answer, a stage waits and is tried again with growing
-  pauses, up to 5 minutes each. These tries do not count as failures. After 30 minutes and at least 5 tries the stage fails with
-  the reason. This holds for the lookup in the cache, for a stage at work and for ffmpeg, which reads the video by itself: after
-  an error there the storage is asked whether it answers. A refused access or a missing file is not an outage. After a restart
-  of the database the watchdog gives all workers a minute to report again.
+  pauses, up to 5 minutes each. These tries do not count as failures. After 30 minutes and at least 5 tries the stage fails
+  with the reason. This holds for the lookup in the cache, for a stage at work, for the saving of its result and for ffmpeg,
+  which reads the video by itself: after an error there the storage is asked whether it answers. A connection that stays open
+  without an answer is given up: after 20 seconds by ffmpeg, which then connects again, after a minute by the database driver.
+  A refused access or a missing file is not an outage.
 * **The end of a run** has a transaction of its own: the last stage, the status of the run and the activation of the first run of
   a match are not mixed. If the scheduler dies in between, its next pass finishes the run.
 * **Cache.** Key = stage, version of its code, version of the sport plugin (only for the stages that use it), hashes of the
@@ -227,7 +229,7 @@ video would otherwise make it request internal addresses. **Any later stage that
 same `SAFE_INPUT`.**
 
 Each service has a storage user with only the rights it needs. The workers, which open the uploaded files, can read a video and
-cannot change or delete it; only the scheduler removes files of matches.
+cannot change or delete it. The files of matches are removed by the scheduler, and by the api when it refuses an upload.
 
 Access: one admin token, of which only the hash is configured, and share links (a token that cannot be guessed, hash stored, 30 days,
 read only, can be revoked). Both are exchanged for a cookie; each has its own, so an admin who opens a link stays the admin. A foreign

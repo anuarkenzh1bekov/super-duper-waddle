@@ -25,7 +25,7 @@ from af_pipeline.outbox import process_outbox
 from af_pipeline.retention import sweep_files
 from af_pipeline.runtime import Runtime
 from af_pipeline.validate import stuck_validation_ids
-from af_pipeline.watchdog import sweep
+from af_pipeline.watchdog import Watchdog
 
 log = logging.getLogger("af.scheduler")
 
@@ -91,6 +91,7 @@ class Loop:
 def build_jobs(rt: Runtime, enqueue_stage: Callable[[str, str, float], None], enqueue_validation: Callable[[str], None],
                interval: float = 2.0, progress: Callable[[], None] = lambda: None) -> list[Job]:
     disp = Dispatcher(rt.db, rt.store, rt.settings, rt.impls, enqueue_stage)
+    dog = Watchdog(rt.db, rt.settings)
     failing_metrics: dict[Any, tuple[int, float]] = {}
     sent_at: dict[str, float] = {}  # asset id -> when its validation task was last sent again
 
@@ -98,7 +99,7 @@ def build_jobs(rt: Runtime, enqueue_stage: Callable[[str, str, float], None], en
         metrics.QUEUED.inc(disp.tick(progress))
 
     def watchdog() -> None:
-        for action, n in sweep(rt.db, rt.settings).items():
+        for action, n in dog.sweep().items():
             if n:
                 metrics.WATCHDOG.labels(action).inc(n)
 

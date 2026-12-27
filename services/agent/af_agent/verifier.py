@@ -23,20 +23,23 @@ def _words(*groups: str) -> re.Pattern[str]:
 
 
 # "one", "один", "бір" are left out: they are mostly not numbers ("one of the reasons"). So is the Kazakh "он" (ten),
-# which is "he" in Russian. Ordinals are allowed: "the second half", "во втором тайме".
+# which is "he" in Russian. Small ordinals are allowed: "the second half", "во втором тайме", "the fifth set". From the
+# sixth on they are numbers that somebody has counted ("in the tenth minute").
 NUMBER_WORDS = _words(
     r"zero|nil|nought|н[оу]л(?:ь|я|ю|е|[её]м|и|ей|ям|ями|ях)|нулев\w*|нөл\w*",
     r"two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty|sixty|seventy",
     r"eighty|ninety|hundreds?|thousands?|dozens?|percent|per cent|twice|thrice|doubled?|tripled?|couple|pair\s+of",
     r"every\s+(?:other|second|third|fourth|fifth|tenth)|(?:a|one)\s+(?:fif|six|seven|eigh|nin|ten)th",
-    r"(?:fif|six|seven|eigh|nin|ten)ths",
+    r"(?:fif|six|seven|eigh|nin|ten)ths|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|\w+teenth|\w+tieth|hundredth",
     r"два|две|двух|двум|двумя|двое|дважды|вдвое|три|тр[её]х|тр[её]м|тремя|трое|трижды|втрое|четыр\w+|пять|пяти|пятью",
-    r"шесть|шести|шестью|семь|семи|семью|восемь|восьми|девять|девяти|десят\w+|\w+надцат\w+|двадцат\w+|тридцат\w+",
+    r"шест(?:ой|ая|ое|ого|ому|ом|ую|ым|ые|ых)|седьм\w+|восьм\w+|девят\w+|сороков\w+|сот(?:ый|ая|ое|ого|ой|ом|ую)",
+    r"шесть|шести|шестью|семь|семи|семью|восемь|десят\w+|\w+надцат\w+|двадцат\w+|тридцат\w+",
     r"сорок|сорока|девяност\w+|\w+десят\w*|сто|ста|двести|триста|(?:пять|шесть|семь|восемь|девять)сот|тысяч\w*",
     r"процент\w*|полтор\w*|сотн\w*|сотен|пар[ау]|(?:пол)?дюжин\w*",
     r"кажд\w+\s+(?:втор|трет|четв[её]рт|пят|шест|седьм|восьм|девят|десят)\w*",
     r"екі|үш|төрт|бес|алты|жеті|сегіз|тоғыз|жиырма|отыз|қырық|елу|алпыс|жетпіс|сексен|тоқсан|жүз|мың|пайыз\w*",
-    r"жарым|ширек\w*|ширег\w*|ондаған|жүздеген|әр(?:бір)?\s+(?:екінші|үшінші|төртінші|бесінші|оныншы)")
+    r"(?:он\s+\w+|алты|жеті|сегізі|тоғызы|оны|жиырмасы)нш[іы]\w*",
+    r"жарым|(?<!нші )(?<!соңғы )шире[кг]\w*|ондаған|жүздеген|әр(?:бір)?\s+(?:екінші|үшінші|төртінші|бесінші|оныншы)")
 
 # Words that state or hint at a verdict. The verdict is code's job.
 VERDICT_WORDS = re.compile(
@@ -50,13 +53,16 @@ OURS = _words(r"our|ours|we|us|наш\w*|мы|нас|нам|нами|біз\w*")
 OPPONENT = _words(r"opponents?|opposition|rivals?|other team|they|their|theirs",
                   r"соперник\w*|противник\w*|они|у\s+них|их\s+(?!был|всего|стал|оказал)[^\W\d_]{3,}",
                   r"қарсылас\w*|олар\w*")
-NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b")
+# Small Latin letters count too, but not the article in "gave the team a lift". Small Cyrillic ones do not: "команда в атаке",
+# "команда а" are a preposition and a conjunction.
+NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b|(?<!\bthe )(?<!\bour )(?<!their )\b(?i:team|side|команд\w*)\s+([ab])\b")
 
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
 # looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not.
 FOOTBALL_PHRASES = re.compile(
-    r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b|\bhalf[\s-]time\b"
-    r"|\bthe\s+third\s+(?!of\b)[a-z]+|\b(?:first|second|third|fourth|last|final)\s+quarter\b"  # the ordinal
+    r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b(?![\s-]+quarter)|\bhalf[\s-]time\b"
+    r"|\bthe\s+third\s+(?!of\b)[a-z]+|\b(?:first|second|third|fourth|last|final)[\s-]+quarter\b"  # the ordinal
+    r"|\b(?:(?:перв|втор|четв[её]рт|последн|финальн)\w+|треть(?:я|ю|ей))\s+четверт(?:ь|и|ью)\b"
     r"|\b(?:в|на)?\s*(?:своей|чужой|первой|второй|финальной|последней|атакующей|защитной|средней)"
     r"\s+(?:половин\w*|трети?\w*)(?:\s+пол[яеі]\w*)?"
     r"|\bво\s+(?:первом|втором)\s+тайме\b|\bв\s+(?:первом|втором)\s+тайме\b"
@@ -198,7 +204,7 @@ def _check_teams(template: str, results: Mapping[str, Mapping[str, Any]], our_si
         n = sentence.count("\x00")
         subjects = {_side_of(results[rid], path) for rid, path in refs[i:i + n]} - {None}
         i += n
-        named = {{"А": "A", "В": "B"}.get(x, x) for x in NAMED.findall(sentence)}
+        named = {{"А": "A", "В": "B"}.get(x or y, (x or y).upper()) for x, y in NAMED.findall(sentence)}
         if our_side and OURS.search(sentence):
             named.add(our_side)
         if our_side and OPPONENT.search(sentence):

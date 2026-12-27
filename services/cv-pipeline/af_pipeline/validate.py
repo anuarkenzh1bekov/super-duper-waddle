@@ -38,7 +38,10 @@ MAX_STOPPED = 3
 # Real containers only. Playlists (hls, dash, concat) are text files with addresses that ffmpeg opens by itself: with them
 # an uploaded file could send requests to the internal network. Every other call of ffmpeg on an upload needs this too.
 SAFE_INPUT = ("-protocol_whitelist", "https,http,tcp,tls,crypto",
-              "-format_whitelist", "mov,matroska,mpegts,avi")
+              "-format_whitelist", "mov,matroska,mpegts,avi",
+              # In microseconds. A storage that vanishes does not always close the connection, and ffmpeg would wait for its next
+              # byte until the time limit of the stage. ffmpeg connects again after this pause, ffprobe reports the network.
+              "-rw_timeout", "20000000")
 _REFUSED = re.compile(r"HTTP error|Server returned", re.IGNORECASE)  # the storage answered, but not with the file
 _NO_MEMORY = re.compile(r"Cannot allocate memory", re.IGNORECASE)
 
