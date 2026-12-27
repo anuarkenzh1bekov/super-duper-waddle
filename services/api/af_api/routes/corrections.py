@@ -4,17 +4,21 @@ import uuid
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from af_api import schemas
 from af_api.errors import ApiError
+from af_api.idempotency import run_idempotent
+from af_api.paging import after_number, page
 from af_api.repo import audit, corrections, matches, periods, runs
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, admin_only
 from af_contracts import ErrorCode
 from af_sports import get_sport
 
-router = APIRouter(prefix="/v1", tags=["corrections"])
+router = APIRouter(prefix="/v1", tags=["corrections"], route_class=RepeatingRoute)
 OUTSIDE_CM = 1000  # the ball may be up to 10 m outside the lines
 
 Millis = Annotated[int, Field(ge=0, le=24 * 3600_000)]
@@ -135,8 +139,7 @@ def _check_state(conn, match: dict, match_id: uuid.UUID, action: str, payload: d
 
 @router.post("/matches/{match_id}/corrections", status_code=201, response_model=schemas.CorrectionCreated)
 def add_correction(match_id: uuid.UUID, body: CorrectionIn, request: Request, p: Principal = Depends(admin_only)):
-    with request.app.state.db.tx(p.scope_for(match_id)) as conn:
-        m = get_match_or_404(conn, p, match_id)
+    def do():
         _check_against_sport(m, body.payload)
         # waits for a run that is being activated right now, so the correction cannot land on the old run
         matches.lock_shared(conn, match_id)
@@ -155,7 +158,13 @@ def add_correction(match_id: uuid.UUID, body: CorrectionIn, request: Request, p:
                               payload=body.payload, before=before, anchor=anchor, author=p.subject)
         audit.record(conn, p.subject, "correction.add", match_id, correction_id=cid, action=body.action,
                      target_id=body.target_id, run_id=run_id)
-    return {"id": cid}
+        return 201, {"id": cid}
+
+    with request.app.state.db.tx(p.scope_for(match_id)) as conn:
+        m = get_match_or_404(conn, p, match_id)
+        # an added event has no natural key: without this a request repeated after a lost answer adds it twice
+        status, resp = run_idempotent(request, conn, p, f"POST /matches/{match_id}/corrections", body.model_dump(), do)
+    return JSONResponse(resp, status_code=status)
 
 
 @router.delete("/corrections/{correction_id}", response_model=schemas.CorrectionReverted)
@@ -184,8 +193,10 @@ def revert_correction(correction_id: int, request: Request, p: Principal = Depen
 
 @router.get("/matches/{match_id}/corrections", response_model=schemas.CorrectionList)
 def list_corrections(match_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only),
-                     status: Literal["applied", "unmatched", "reverted"] | None = Query(None)):
+                     status: Literal["applied", "unmatched", "reverted"] | None = Query(None),
+                     limit: int = Query(100, ge=1, le=500), cursor: str | None = None):
+    before = after_number(cursor)
     with request.app.state.db.tx() as conn:
         get_match_or_404(conn, p, match_id)
-        rows = corrections.of_active_run(conn, match_id, status)
-    return {"items": [{**r, "run_id": str(r["run_id"])} for r in rows]}
+        rows = corrections.of_active_run(conn, match_id, status, before=before, limit=limit + 1)
+    return page(rows, limit, "id")

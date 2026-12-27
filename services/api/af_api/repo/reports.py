@@ -63,10 +63,10 @@ def clips(conn: Conn, match_id: UUID, *, kind: str | None, limit: int) -> list[R
                         [*args, limit]).fetchall()
 
 
-def tracks(conn: Conn, match_id: UUID) -> list[Row]:
+def tracks(conn: Conn, match_id: UUID, *, after: int | None, limit: int) -> list[Row]:
     return conn.execute("select track_id, role, team_side, position_role, position_role_conf, t_first_ms, t_last_ms,"
-                        " mean_conf from read.tracks_effective where match_id=%s order by track_id",
-                        [match_id]).fetchall()
+                        " mean_conf from read.tracks_effective where match_id=%s and track_id > %s"
+                        " order by track_id limit %s", [match_id, -1 if after is None else after, limit]).fetchall()
 
 
 def phases(conn: Conn, match_id: UUID) -> list[Row]:

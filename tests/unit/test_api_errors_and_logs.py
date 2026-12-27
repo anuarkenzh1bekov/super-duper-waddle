@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import uuid
 from contextlib import contextmanager
 
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 from af_api.agent_client import AgentBusy, HttpAgentClient
 from af_api.app import create_app
 from af_api.errors import STATUS, problem
-from af_api.ratelimit import client_ip
+from af_api.ratelimit import TrustedProxy, client_ip
 from af_common.jsonlog import JsonFormatter, log_context
 from af_common.settings import Settings
 from af_common.tokens import hash_token
@@ -127,20 +128,70 @@ def test_unknown_methods_and_paths_do_not_create_new_metric_labels():
 # ------------------------------------------------------------------ addresses behind the proxy
 def test_the_address_added_by_the_proxy_is_used():
     class Req:
-        def __init__(self, xff, trust):
+        def __init__(self, xff, proxy):
             self.headers = {"x-forwarded-for": xff} if xff else {}
             self.client = type("C", (), {"host": "10.0.0.1"})()
-            st = type("S", (), {"settings": Settings(trust_forwarded_for=trust)})()
+            st = type("S", (), {"proxy": TrustedProxy(proxy)})()
             self.app = type("A", (), {"state": st})()
 
-    assert client_ip(Req("6.6.6.6, 203.0.113.7", True)) == "203.0.113.7"  # the first one is sent by the client
-    assert client_ip(Req("203.0.113.7", True)) == "203.0.113.7"
-    assert client_ip(Req("203.0.113.7", False)) == "10.0.0.1"
-    assert client_ip(Req("", True)) == "10.0.0.1"
+    assert client_ip(Req("6.6.6.6, 203.0.113.7", "10.0.0.1")) == "203.0.113.7"  # the first one is sent by the client
+    assert client_ip(Req("203.0.113.7", "10.0.0.1")) == "203.0.113.7"
+    assert client_ip(Req("203.0.113.7", "")) == "10.0.0.1"
+    assert client_ip(Req("203.0.113.7", "10.0.0.2")) == "10.0.0.1"  # another container of the network
+    assert client_ip(Req("", "10.0.0.1")) == "10.0.0.1"
+
+
+def test_the_address_of_the_proxy_is_looked_up_again_and_nobody_waits_for_it(monkeypatch):
+    """The container of the proxy starts after the api, and has a new address after a restart."""
+    from af_api import ratelimit
+
+    answers, asked = [OSError("unknown name"), ["10.0.0.7"], ["10.0.0.9"], OSError("away")], threading.Semaphore(0)
+
+    def getaddrinfo(name, port):
+        assert name == "caddy"
+        try:
+            a = answers.pop(0)
+            if isinstance(a, OSError):
+                raise a
+            return [(0, 0, 0, "", (ip, 0)) for ip in a]
+        finally:
+            asked.release()
+
+    monkeypatch.setattr(ratelimit.socket, "getaddrinfo", getaddrinfo)
+    proxy = TrustedProxy("caddy")
+
+    def ask(address):
+        for t in [t for t in threading.enumerate() if t.name == "proxy-address"]:
+            t.join(5)
+        return address in proxy
+
+    assert "10.0.0.7" not in proxy and asked.acquire(timeout=5)  # the name is not known yet
+    assert not ask("10.0.0.7") and len(answers) == 3  # asked a moment ago: not again at once
+    monkeypatch.setattr(TrustedProxy, "UNKNOWN_S", 0.0)
+    assert not ask("10.0.0.7") and ask("10.0.0.7")
+    assert not ask("10.0.0.9") and ask("10.0.0.9") and not ask("10.0.0.7")
+    assert ask("10.0.0.9")  # the name cannot be looked up at the moment: the last answer stays
+    assert "10.0.0.1" not in TrustedProxy("") and "" not in TrustedProxy("")
+
+
+def test_a_wrong_method_is_not_an_invalid_value():
+    r = client().patch("/v1/auth/login", json={}, headers={"x-af-csrf": "1"})
+    assert (r.status_code, r.json()["code"], r.headers["allow"]) == (405, "method_not_allowed", "POST")
+
+
+def test_an_https_site_with_an_open_cookie_is_reported_at_the_start(caplog):
+    for frontend, secure, expected in (("https://x.test", False, 1), ("https://x.test", True, 0), ("http://x.test", False, 0)):
+        caplog.clear()
+        app = create_app(Settings(frontend_url=frontend, cookie_secure=secure), db=BrokenDb(RuntimeError()),
+                         s3=type("S3", (), {"ensure_bucket": lambda self: None})(), tasks=object(), agent=object())
+        with TestClient(app):
+            pass
+        caplog.set_level(logging.INFO)
+        assert len([r for r in caplog.records if "AF_COOKIE_SECURE" in r.getMessage()]) == expected, frontend
 
 
 def test_bad_logins_of_one_address_do_not_block_another():
-    c = client(trust_forwarded_for=True)
+    c = client(trusted_proxy="testclient")
     h = {"x-af-csrf": "1"}
     codes = [c.post("/v1/auth/login", json={"token": "bad"}, headers={**h, "x-forwarded-for": "198.51.100.1"}).status_code
              for _ in range(11)]

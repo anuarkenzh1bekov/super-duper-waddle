@@ -9,10 +9,12 @@ from af_common.settings import Settings
 
 
 class FakeConn:
-    def __init__(self, rows):
-        self.rows = rows
+    def __init__(self, rows, asked):
+        self.rows, self.asked = rows, asked
 
     def execute(self, sql, args=None):
+        self.asked.append(args)
+
         class R:
             def __iter__(s):
                 return iter(self.rows())
@@ -22,14 +24,13 @@ class FakeConn:
 class FakeDb:
     def __init__(self):
         self.latest: dict = {}
-        self.queries = 0
+        self.queries: list = []
 
     @contextmanager
     def tx(self, scope=None):
         def rows():
-            self.queries += 1
             return [{"run_id": k, "m": v} for k, v in self.latest.items()]
-        yield FakeConn(rows)
+        yield FakeConn(rows, self.queries)
 
 
 def test_hub_wakes_subscribers_with_one_query_for_all():
@@ -41,13 +42,13 @@ def test_hub_wakes_subscribers_with_one_query_for_all():
         db.latest = {r1: 5}
         await asyncio.wait_for(e1.wait(), 1)
         assert e1b.is_set() and not e2.is_set()  # only the subscribers of the run that changed
-        q_after_first = db.queries
         e1.clear()
         await asyncio.sleep(0.05)
         assert not e1.is_set()  # nothing new: no wake-up
         db.latest = {r1: 6, r2: 1}
         await asyncio.wait_for(e2.wait(), 1)
-        assert db.queries >= q_after_first  # polling cost does not depend on the number of subscribers
+        # one query asks for all watched runs, however many clients watch them
+        assert all(sorted(asked) == sorted([r1, r2]) for (asked,) in db.queries)
         for r, e in ((r1, e1), (r1, e1b), (r2, e2)):
             hub.unsubscribe(r, e)
         assert not hub._subs

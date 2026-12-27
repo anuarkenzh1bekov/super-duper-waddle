@@ -46,9 +46,12 @@ class MatchItem(BaseModel):
     active_run_id: uuid.UUID | None
 
 
-class MatchPage(BaseModel):
+class Page(BaseModel):
+    next_cursor: str | None  # the "cursor" of the next page; null on the last one
+
+
+class MatchPage(Page):
     items: list[MatchItem]
-    next_cursor: str | None
 
 
 class Team(BaseModel):
@@ -146,7 +149,7 @@ class RunItem(Run):
     is_active: bool
 
 
-class RunList(BaseModel):
+class RunList(Page):
     items: list[RunItem]
 
 
@@ -204,7 +207,7 @@ class Correction(BaseModel):
     reverted_at: dt.datetime | None
 
 
-class CorrectionList(BaseModel):
+class CorrectionList(Page):
     items: list[Correction]
 
 
@@ -313,7 +316,7 @@ class Track(BaseModel):
     mean_conf: float | None
 
 
-class TrackList(BaseModel):
+class TrackList(Page):
     items: list[Track]
 
 
@@ -354,7 +357,7 @@ class Media(BaseModel):
 # ---------- share links ----------
 class ShareCreated(BaseModel):
     id: uuid.UUID
-    token: str  # shown once
+    token: str  # only here, and again for a repeated request with the same Idempotency-Key
     expires_at: dt.datetime
     path: str
 
@@ -402,7 +405,7 @@ class HypothesisOut(Hypothesis):
     results: Any = None
 
 
-class HypothesisList(BaseModel):
+class HypothesisList(Page):
     items: list[Hypothesis]
 
 

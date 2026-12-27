@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from af_api import errors, observe
 from af_api.agent_client import AgentClient, HttpAgentClient
 from af_api.observe import mask_ip, note
-from af_api.ratelimit import RateLimiter, client_ip
+from af_api.ratelimit import RateLimiter, TrustedProxy, client_ip
 from af_api.security import CSRF_HEADER, csrf_ok
 from af_api.tasks import CeleryTaskSender, TaskSender
 from af_common.db import Database
@@ -86,6 +86,9 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         setup_logging(s.log_level, s.log_format)
+        if s.frontend_url.startswith("https://") and not s.cookie_secure:
+            logging.getLogger("af.api").warning("AF_COOKIE_SECURE is false although the site is served over https: the browser"
+                                                " would also send the session over plain http. Set it to true.")
         app.state.db = db or Database.of(s)
         try:
             if own_db:
@@ -105,6 +108,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
                   docs_url="/v1/docs", openapi_url="/v1/openapi.json")
     app.state.settings = s
     app.state.limiter = RateLimiter()
+    app.state.proxy = TrustedProxy(s.trusted_proxy)
     errors.install(app)
     # the last one added is the outermost: Observe > CORS > Guard > the app
     app.add_middleware(_Guard, settings=s)

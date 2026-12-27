@@ -6,6 +6,8 @@ instances the limits would be per instance; move the counters to Redis at that p
 
 from __future__ import annotations
 
+import logging
+import socket
 import threading
 import time
 from collections import defaultdict, deque
@@ -16,6 +18,34 @@ from fastapi import Depends, Request
 from af_api.errors import ApiError
 from af_api.security import Principal, current_principal
 from af_contracts import ErrorCode
+
+log = logging.getLogger("af.api")
+
+
+class TrustedProxy:
+    """The addresses of the proxy that AF_TRUSTED_PROXY names. ``address in proxy`` never waits: when the answer may be old,
+    the name is looked up in a thread and the next request gets the new one. A container has a new address after a restart."""
+
+    KNOWN_S, UNKNOWN_S = 30.0, 5.0
+
+    def __init__(self, name: str) -> None:
+        self.name, self._known, self._looked_up = name, frozenset({name}), float("-inf")
+
+    def look_up(self) -> None:
+        self._looked_up = time.monotonic()
+        try:
+            self._known = frozenset({str(info[4][0]) for info in socket.getaddrinfo(self.name, None)})
+        except OSError as e:  # the proxy starts after the api; the old addresses stay
+            log.debug("the address of the proxy %s is not known: %s", self.name, e)
+
+    def __contains__(self, address: str) -> bool:
+        if not self.name:
+            return False
+        known = address in self._known
+        if time.monotonic() - self._looked_up > (self.KNOWN_S if known else self.UNKNOWN_S):
+            self._looked_up = time.monotonic()  # one thread at a time
+            threading.Thread(target=self.look_up, name="proxy-address", daemon=True).start()
+        return known
 
 
 class RateLimiter:
@@ -61,13 +91,13 @@ class RateLimiter:
 
 
 def client_ip(request: Request) -> str:
-    """Address of the visitor. Behind the proxy it is the LAST entry of X-Forwarded-For: the proxy adds that one
-    itself, while everything before it may be invented by the client to get around the limits."""
-    if request.app.state.settings.trust_forwarded_for:
-        fwd = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
-        if fwd:
-            return fwd
-    return request.client.host if request.client else "unknown"
+    """Address of the visitor. For a request from the proxy it is the LAST entry of X-Forwarded-For: the proxy adds that
+    one itself, while everything before it may be invented by the client to get around the limits. From anybody else (another
+    container of the network) the header is not read at all."""
+    host = request.client.host if request.client else "unknown"
+    if host in request.app.state.proxy:
+        return request.headers.get("x-forwarded-for", "").split(",")[-1].strip() or host
+    return host
 
 
 def limited(retry_after: float) -> ApiError:

@@ -14,7 +14,7 @@ from af_common.hashing import stable_hash
 from af_contracts import ErrorCode
 
 
-def _key(request: Request) -> str | None:
+def given_key(request: Request) -> str | None:
     key = request.headers.get("idempotency-key")
     if key and len(key) > 200:
         raise ApiError(ErrorCode.VALIDATION, {"field": "Idempotency-Key"})
@@ -24,7 +24,7 @@ def _key(request: Request) -> str | None:
 def stored_answer(request: Request, conn, principal: Principal, endpoint: str, body: Any) -> tuple[int, dict] | None:
     """The answer stored for this key, if any. Reads without the lock: a request that wants to do slow work before it
     takes the lock (a storage call) may first see that the answer is already there. run_idempotent checks again."""
-    key = _key(request)
+    key = given_key(request)
     if not key:
         return None
     row = idempotency.get(conn, principal.subject, endpoint, key)
@@ -37,7 +37,7 @@ def stored_answer(request: Request, conn, principal: Principal, endpoint: str, b
 
 def run_idempotent(request: Request, conn, principal: Principal, endpoint: str, body: Any,
                    fn: Callable[[], tuple[int, dict]]) -> tuple[int, dict]:
-    key = _key(request)
+    key = given_key(request)
     if not key:
         return fn()
     req_hash = stable_hash(body)

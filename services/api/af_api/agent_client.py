@@ -20,7 +20,9 @@ class AgentBusy(AgentUnavailable):
 
 
 class AgentClient(Protocol):
-    def ask(self, match_id: uuid.UUID, question: str) -> str: ...
+    def ask(self, match_id: uuid.UUID, question: str, hypothesis_id: uuid.UUID | None = None) -> str:
+        """The id of the stored question. A question with ``hypothesis_id`` that is there already is not asked again."""
+        ...
 
 
 class HttpAgentClient:
@@ -29,9 +31,12 @@ class HttpAgentClient:
         self.token = settings.agent_service_token.get_secret_value()
         self.timeout = settings.agent_call_timeout_seconds
 
-    def ask(self, match_id: uuid.UUID, question: str) -> str:
+    def ask(self, match_id: uuid.UUID, question: str, hypothesis_id: uuid.UUID | None = None) -> str:
+        body = {"match_id": str(match_id), "question": question}
+        if hypothesis_id is not None:
+            body["hypothesis_id"] = str(hypothesis_id)
         try:
-            r = httpx.post(f"{self.url}/internal/v1/hypotheses", json={"match_id": str(match_id), "question": question},
+            r = httpx.post(f"{self.url}/internal/v1/hypotheses", json=body,
                            headers={"x-service-token": self.token, "x-request-id": context("request_id")},
                            timeout=self.timeout)
             r.raise_for_status()

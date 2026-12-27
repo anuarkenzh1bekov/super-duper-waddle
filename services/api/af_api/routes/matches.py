@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import datetime as dt
 import uuid
 from typing import Literal
@@ -12,13 +11,15 @@ from pydantic import BaseModel, Field, model_validator
 from af_api import schemas
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
+from af_api.paging import after_time, page
 from af_api.repo import audit, consent, matches, reports
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, admin_only, current_principal
 from af_common.ids import new_id
 from af_contracts import ErrorCode
 from af_sports import get_sport
 
-router = APIRouter(prefix="/v1", tags=["matches"])
+router = APIRouter(prefix="/v1", tags=["matches"], route_class=RepeatingRoute)
 Scope = Literal["filming", "processing", "training"]
 
 
@@ -73,18 +74,6 @@ def get_match_or_404(conn, p: Principal, match_id: uuid.UUID):
     if not row:
         raise ApiError(ErrorCode.NOT_FOUND)
     return row
-
-
-def _cursor_enc(created, mid) -> str:
-    return base64.urlsafe_b64encode(f"{created.isoformat()}|{mid}".encode()).decode()
-
-
-def _cursor_dec(c: str):
-    try:
-        ts, mid = base64.urlsafe_b64decode(c.encode()).decode().split("|")
-        return dt.datetime.fromisoformat(ts), uuid.UUID(mid)
-    except Exception as e:  # noqa: BLE001
-        raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
 
 
 @router.post("/matches", status_code=201, response_model=schemas.MatchCreated)
@@ -148,14 +137,10 @@ def get_consent(match_id: uuid.UUID, request: Request, p: Principal = Depends(ad
 @router.get("/matches", response_model=schemas.MatchPage)
 def list_matches(request: Request, p: Principal = Depends(current_principal),
                  limit: int = Query(20, ge=1, le=100), cursor: str | None = None):
-    before = _cursor_dec(cursor) if cursor else None
+    before = after_time(cursor)
     with request.app.state.db.tx(p.scope) as conn:
         rows = matches.page(conn, only=None if p.is_admin else p.match_id, before=before, limit=limit + 1)
-    more = rows[limit:]
-    rows = rows[:limit]
-    return {"items": [{**r, "id": str(r["id"]),
-                       "active_run_id": str(r["active_run_id"]) if r["active_run_id"] else None} for r in rows],
-            "next_cursor": _cursor_enc(rows[-1]["created_at"], rows[-1]["id"]) if more else None}
+    return page(rows, limit, "created_at", "id")
 
 
 @router.get("/matches/{match_id}", response_model=schemas.MatchOut)

@@ -11,9 +11,11 @@ from pydantic import BaseModel, Field
 
 from af_api import schemas
 from af_api.errors import ApiError
+from af_api.idempotency import run_idempotent
 from af_api.observe import note
 from af_api.repo import audit, consent, matches, runs, sessions, shares
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import (
     Principal,
     admin_only,
@@ -24,10 +26,10 @@ from af_api.security import (
     set_session_cookie,
 )
 from af_common.ids import new_id
-from af_common.tokens import generate_token, hash_token
+from af_common.tokens import derived_token, generate_token, hash_token
 from af_contracts import ErrorCode
 
-router = APIRouter(tags=["share"])
+router = APIRouter(tags=["share"], route_class=RepeatingRoute)
 
 
 class ShareIn(BaseModel):
@@ -36,21 +38,33 @@ class ShareIn(BaseModel):
 
 @router.post("/v1/matches/{match_id}/share-links", status_code=201, response_model=schemas.ShareCreated)
 def create_share(match_id: uuid.UUID, body: ShareIn, request: Request, p: Principal = Depends(admin_only)):
+    """The answer is stored for the Idempotency-Key without the token, which is never written anywhere: a repeated request
+    gets it computed again."""
     s = request.app.state.settings
-    token = generate_token()
-    lid = new_id()
-    exp = now() + timedelta(days=body.days or s.share_link_default_days)
-    with request.app.state.db.tx() as conn:
-        get_match_or_404(conn, p, match_id)
+    secret = s.share_link_secret.get_secret_value()
+    token = None
+
+    def do():
+        nonlocal token
+        lid = new_id()
+        token = derived_token(secret, lid.bytes) if secret else generate_token()
+        exp = now() + timedelta(days=body.days or s.share_link_default_days)
         # the same lock as in core.withdraw_consent: a link is either closed by it or refused after it
         matches.lock_shared(conn, match_id)
         if "processing" not in consent.valid_scope(conn, match_id):  # a link shows the video to other people
             raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "processing"})
         shares.add(conn, lid, match_id, token_hash=hash_token(token), created_by=p.subject, expires_at=exp)
         audit.record(conn, p.subject, "share.create", match_id, link_id=lid)
-    # the token is shown once: the DB keeps only its hash
-    return {"id": str(lid), "token": token, "expires_at": exp,
-            "path": f"/v1/shared/{token}"}
+        return 201, {"id": str(lid), "expires_at": exp.isoformat()}
+
+    with request.app.state.db.tx() as conn:
+        get_match_or_404(conn, p, match_id)
+        _, link = run_idempotent(request, conn, p, f"POST /matches/{match_id}/share-links", body.model_dump(), do)
+        if token is None:  # a repeated request
+            token = derived_token(secret, uuid.UUID(link["id"]).bytes)
+            if not shares.has_token(conn, link["id"], hash_token(token)):  # AF_SHARE_LINK_SECRET is empty or was changed
+                raise ApiError(ErrorCode.CONFLICT, {"reason": "token_cannot_be_shown_again", "link_id": link["id"]})
+    return {**link, "token": token, "path": f"/v1/shared/{token}"}
 
 
 @router.get("/v1/matches/{match_id}/share-links", response_model=schemas.ShareList)

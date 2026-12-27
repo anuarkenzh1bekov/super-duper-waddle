@@ -19,6 +19,10 @@ def match_has_video(conn: Conn, match_id: UUID) -> bool:
         " and expires_at > now() limit 1", [match_id, match_id]).fetchone() is not None
 
 
+def video_status(conn: Conn, asset_id: UUID) -> str:
+    return one(conn.execute("select status from core.video_asset where id=%s", [asset_id]))["status"]
+
+
 def add(conn: Conn, upload_id: UUID, match_id: UUID, *, s3_key: str, s3_upload_id: str, filename: str,
         content_type: str, size_bytes: int, part_size_bytes: int, expires_at: datetime) -> None:
     conn.execute(

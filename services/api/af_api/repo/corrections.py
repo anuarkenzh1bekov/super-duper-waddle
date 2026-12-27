@@ -45,9 +45,10 @@ def revert(conn: Conn, correction_id: int, actor: str) -> bool:
                         " where id=%s and reverted_at is null", [actor, correction_id]).rowcount == 1
 
 
-def of_active_run(conn: Conn, match_id: UUID,
-                  status: Literal["applied", "unmatched", "reverted"] | None = None) -> list[Row]:
-    """Older runs keep their own copies, they are not shown."""
+def of_active_run(conn: Conn, match_id: UUID, status: Literal["applied", "unmatched", "reverted"] | None = None, *,
+                  before: int | None = None, limit: int) -> list[Row]:
+    """Newest first; ``before`` is the last one of the previous page. Older runs keep their own copies, they are not
+    shown."""
     where = "match_id=%s and run_id = (select run_id from perception.active_run where match_id=%s)"
     args: list[Any] = [match_id, match_id]
     if status == "reverted":
@@ -55,9 +56,12 @@ def of_active_run(conn: Conn, match_id: UUID,
     elif status:
         where += " and reverted_at is null and match_status=%s"
         args.append(status)
+    if before is not None:
+        where += " and id < %s"
+        args.append(before)
     return conn.execute("select id, run_id, target_kind, target_id, action, payload, anchor, match_status, match_reason,"
-                        " created_at, reverted_at from core.correction where " + where + " order by id desc",
-                        args).fetchall()
+                        " created_at, reverted_at from core.correction where " + where + " order by id desc limit %s",
+                        [*args, limit]).fetchall()
 
 
 def carried_over(conn: Conn, run_id: UUID) -> Row:

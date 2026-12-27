@@ -8,11 +8,12 @@ from af_api import schemas
 from af_api.errors import ApiError
 from af_api.ratelimit import client_ip, limited
 from af_api.repo import audit, sessions
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, create_session, current_principal, session_ids, set_session_cookie
 from af_common.tokens import hash_token, verify_token
 from af_contracts import ErrorCode
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"])
+router = APIRouter(prefix="/v1/auth", tags=["auth"], route_class=RepeatingRoute)
 
 
 class Login(BaseModel):

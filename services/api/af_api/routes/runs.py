@@ -5,29 +5,36 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 from itertools import combinations
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from af_api import schemas
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
+from af_api.paging import after_time, page
+from af_api.ratelimit import client_ip, limited
 from af_api.repo import audit, corrections, runs
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, admin_only, current_principal, resolve_principal
 from af_common.runs import create_run
 from af_contracts import STAGES, TERMINAL_KINDS, TERMINAL_RUN_STATUSES, ErrorCode, RunEventKind, RunOverrides
 from af_sports import plugin_version
 
-router = APIRouter(prefix="/v1", tags=["runs"])
+router = APIRouter(prefix="/v1", tags=["runs"], route_class=RepeatingRoute)
 log = logging.getLogger("af.sse")
 
 SSE_WAIT_S = 5.0  # how long a stream sleeps without news
 SSE_RECHECK_S = 15.0  # how often an open stream checks that access was not taken away
 SSE_MAX_S = 6 * 3600
+# every open stream asks the database each few seconds, so one visitor cannot open as many as he likes
+SSE_PER_VISITOR = 10
+SSE_TOTAL = 300
 
 
 class RunIn(BaseModel):
@@ -121,11 +128,15 @@ def start_run(match_id: uuid.UUID, body: RunIn, request: Request, p: Principal =
 
 
 @router.get("/matches/{match_id}/runs", response_model=schemas.RunList)
-def list_runs(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
+def list_runs(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
+              limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
+    before = after_time(cursor)
     with request.app.state.db.tx(p.scope_for(match_id)) as conn:
         get_match_or_404(conn, p, match_id)
-        rows = runs.of_match(conn, match_id)
-    return {"items": [{**_run_json(r, guest=not p.is_admin), "is_active": bool(r["is_active"])} for r in rows]}
+        rows = runs.of_match(conn, match_id, before=before, limit=limit + 1)
+    out = page(rows, limit, "created_at", "id")
+    return {**out, "items": [{**_run_json(r, guest=not p.is_admin), "is_active": bool(r["is_active"])}
+                             for r in out["items"]]}
 
 
 @router.get("/runs/{run_id}", response_model=schemas.RunOut)
@@ -165,13 +176,13 @@ def submit_calibration(match_id: uuid.UUID, body: CalibrationIn, request: Reques
     with request.app.state.db.tx() as conn:
         get_match_or_404(conn, p, match_id)
         waiting = runs.waiting_for_calibration(conn, match_id)
-        if not waiting:
-            raise ApiError(ErrorCode.NO_INPUT_EXPECTED)
         runs.add_calibration(conn, match_id, t_ms=body.t_ms, points=[x.model_dump() for x in body.points],
                              author=p.subject)
-        for run_id in waiting:
-            runs.resume_calibration(conn, run_id)
-        resumed = [str(run_id) for run_id in waiting]
+        # a run can be canceled or get its points from another request after the list was read: only those that took them
+        # count, and without any the points are not kept either
+        resumed = [str(run_id) for run_id in waiting if runs.resume_calibration(conn, run_id)]
+        if not resumed:
+            raise ApiError(ErrorCode.NO_INPUT_EXPECTED)
         audit.record(conn, p.subject, "calibration.submit", match_id, run_ids=resumed)
     return {"resumed_runs": resumed}
 
@@ -195,6 +206,7 @@ class RunEventHub:
         self._subs: dict[uuid.UUID, set[asyncio.Event]] = {}
         self._seen: dict[uuid.UUID, int] = {}
         self._task: asyncio.Task | None = None
+        self.open: Counter[str] = Counter()  # visitor -> streams
         self._failing = False
 
     def _latest(self, run_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
@@ -209,7 +221,7 @@ class RunEventHub:
                 continue
             try:
                 latest = await asyncio.to_thread(self._latest, watched)
-            except Exception:  # noqa: BLE001 - transient DB failure: clients keep waiting, next tick retries
+            except Exception:  # transient DB failure: clients keep waiting, next tick retries
                 if not self._failing:  # said once, not every second
                     log.warning("live updates are paused: run events cannot be read", exc_info=True,
                                 extra={"n_watched_runs": len(watched)})
@@ -223,6 +235,9 @@ class RunEventHub:
                     self._seen[rid] = m
                     for ev in self._subs.get(rid, ()):
                         ev.set()
+
+    def full(self, visitor: str) -> bool:
+        return self.open[visitor] >= SSE_PER_VISITOR or self.open.total() >= SSE_TOTAL
 
     def subscribe(self, run_id: uuid.UUID) -> asyncio.Event:
         loop = asyncio.get_running_loop()
@@ -272,7 +287,9 @@ def _last_event_id(request: Request) -> int | None:
 @router.get("/runs/{run_id}/events", response_class=StreamingResponse)
 async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
     """Server-sent events: a snapshot, then every event of the run until it ends. ``Last-Event-ID`` resumes."""
-    db = request.app.state.db
+    db, hub, visitor = request.app.state.db, _hub(request), f"{p.subject} {client_ip(request)}"
+    if hub.full(visitor):
+        raise limited(SSE_RECHECK_S)
     last_id = _last_event_id(request)
     guest = not p.is_admin
 
@@ -292,8 +309,10 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
         return run is None or run["status"] in TERMINAL_RUN_STATUSES, events
 
     def still_allowed() -> bool:
+        """The stream was opened as admin or as guest, and what it shows depends on that. An admin who has logged out may
+        still be a guest of the match: that stream ends too, and the browser opens the one of a guest."""
         now_p = resolve_principal(request)
-        return now_p is not None and now_p.can_access(snap["run"]["match_id"])
+        return now_p is not None and now_p.can_access(snap["run"]["match_id"]) and (guest or now_p.is_admin)
 
     snap = await asyncio.to_thread(check_and_snapshot)  # 404 before the stream starts
 
@@ -303,8 +322,8 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
             yield _sse("run.snapshot", snap)
             if snap["run"]["status"] in TERMINAL_RUN_STATUSES:
                 return
-        hub = _hub(request)
         ev = hub.subscribe(run_id)
+        hub.open[visitor] += 1
         opened = checked = last_ping = time.monotonic()
         try:
             while time.monotonic() - opened < SSE_MAX_S:
@@ -335,11 +354,13 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
                     if time.monotonic() - last_ping > 15:
                         last_ping = time.monotonic()
                         yield ": ping\n\n"
-        except Exception:  # noqa: BLE001 - the browser reconnects with Last-Event-ID and loses nothing
+        except Exception:  # the browser reconnects with Last-Event-ID and loses nothing
             log.warning("event stream interrupted, the client will reconnect", exc_info=True,
                         extra={"run_id": str(run_id), "last_event_id": cursor})
         finally:
             hub.unsubscribe(run_id, ev)
+            hub.open[visitor] -= 1
+            hub.open += Counter()  # forgets the visitors who have none left
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

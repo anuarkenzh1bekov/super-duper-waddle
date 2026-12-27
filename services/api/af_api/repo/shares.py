@@ -13,6 +13,11 @@ def add(conn: Conn, link_id: UUID, match_id: UUID, *, token_hash: str, created_b
                  " values (%s,%s,%s,%s,%s)", [link_id, match_id, token_hash, created_by, expires_at])
 
 
+def has_token(conn: Conn, link_id: UUID | str, token_hash: str) -> bool:
+    return conn.execute("select 1 from core.share_link where id=%s and token_hash=%s",
+                        [link_id, token_hash]).fetchone() is not None
+
+
 def of_match(conn: Conn, match_id: UUID) -> list[Row]:
     return conn.execute("select id, created_at, expires_at, revoked_at from core.share_link"
                         " where match_id=%s order by created_at desc", [match_id]).fetchall()

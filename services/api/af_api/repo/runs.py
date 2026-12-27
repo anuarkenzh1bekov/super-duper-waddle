@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -16,10 +17,13 @@ def active_id(conn: Conn, match_id: UUID) -> UUID | None:
     return row["run_id"] if row else None
 
 
-def of_match(conn: Conn, match_id: UUID) -> list[Row]:
+def of_match(conn: Conn, match_id: UUID, *, before: tuple[datetime, UUID] | None, limit: int) -> list[Row]:
+    """Newest first. ``before`` is the last row of the previous page."""
     return conn.execute("select r.*, (a.run_id = r.id) as is_active from perception.run r"
                         " left join perception.active_run a on a.match_id = r.match_id"
-                        " where r.match_id=%s order by r.created_at desc", [match_id]).fetchall()
+                        " where r.match_id=%s" + (" and (r.created_at, r.id) < (%s, %s)" if before else "")
+                        + " order by r.created_at desc, r.id desc limit %s",
+                        [match_id, *(before or ()), limit]).fetchall()
 
 
 def stages(conn: Conn, run_id: UUID) -> list[Row]:
@@ -40,7 +44,8 @@ def cancel(conn: Conn, run_id: UUID) -> bool:
 def waiting_for_calibration(conn: Conn, match_id: UUID) -> list[UUID]:
     return [r["id"] for r in conn.execute(
         "select r.id from perception.run r join perception.stage_run s on s.run_id = r.id"
-        " where r.match_id=%s and s.stage='calibrate' and s.status='waiting_for_input'", [match_id])]
+        " where r.match_id=%s and s.stage='calibrate' and s.status='waiting_for_input'"
+        " order by r.id", [match_id])]
 
 
 def add_calibration(conn: Conn, match_id: UUID, *, t_ms: int, points: list[dict[str, Any]], author: str) -> None:
@@ -48,8 +53,9 @@ def add_calibration(conn: Conn, match_id: UUID, *, t_ms: int, points: list[dict[
                  [match_id, t_ms, json.dumps(points), author])
 
 
-def resume_calibration(conn: Conn, run_id: UUID) -> None:
-    conn.execute("select perception.provide_input(%s, 'calibrate')", [run_id])
+def resume_calibration(conn: Conn, run_id: UUID) -> bool:
+    """False if the run does not wait for the points any more."""
+    return one(conn.execute("select perception.provide_input(%s, 'calibrate') as ok", [run_id]))["ok"]
 
 
 # ------------------------------------------------------------------ events of a run

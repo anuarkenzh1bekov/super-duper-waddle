@@ -33,7 +33,11 @@ def test_clips_follow_the_corrections_of_their_event(env):
     mid, _ = ready_match(env)
     before = [c for c in clips_of(env, mid) if c["kind"] == "event"]
     events = {int(e["event_ref"][2:]): e for e in events_of(env, mid)}
-    middle = [c for c in before if 60_000 < c["t_start_ms"] < 500_000]
+    # an event is moved by five seconds, so it must not be one that would leave its period
+    periods = env.client.get(f"/v1/matches/{mid}/periods").json()["items"]
+    middle = [c for c in before if 60_000 < c["t_start_ms"] < 500_000 and any(
+        p["t_start_ms"] <= events[c["event_id"]]["t_ms"] and events[c["event_id"]]["t_ms"] + 5000 < p["t_end_ms"]
+        for p in periods)]
     gone, moved, retyped = (c["event_id"] for c in middle[:3])
     new_type = "shot" if events[retyped]["type_code"] != "shot" else "pass"
     undo = add_correction(env, mid, action="delete", target_id=gone)

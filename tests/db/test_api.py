@@ -234,7 +234,7 @@ class FakeAgent:
     def __init__(self):
         self.asked, self.down = [], False
 
-    def ask(self, match_id, question):
+    def ask(self, match_id, question, hypothesis_id=None):
         from af_api.agent_client import AgentUnavailable
         if self.down:
             raise AgentUnavailable("down")

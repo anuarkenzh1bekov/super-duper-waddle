@@ -16,10 +16,11 @@ from af_api import schemas
 from af_api.errors import ApiError
 from af_api.repo import audit, periods
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, admin_only, current_principal
 from af_contracts import ErrorCode
 
-router = APIRouter(prefix="/v1/matches/{match_id}/periods", tags=["periods"])
+router = APIRouter(prefix="/v1/matches/{match_id}/periods", tags=["periods"], route_class=RepeatingRoute)
 Millis = Annotated[int, Field(ge=0, le=24 * 3600_000)]
 
 

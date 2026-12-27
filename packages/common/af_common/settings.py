@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     session_ttl_seconds: int = 12 * 3600
     share_session_ttl_seconds: int = 6 * 3600
     share_link_default_days: int = 30
+    # The token of a link is computed from this and the id of the link, so a repeated request gets the same token although
+    # only its hash is stored. Links work without it and after a change of it, only the repetition is refused.
+    share_link_secret: SecretStr = SecretStr("")
     cookie_name: str = "af_session"
     share_cookie_name: str = "af_share"  # its own cookie: opening a link must not end the session of the admin
     cookie_secure: bool = True
@@ -89,8 +92,9 @@ class Settings(BaseSettings):
     rate_limit_questions_per_minute: int = 10
     rate_limit_questions_per_day: int = 100
     rate_limit_uploads_per_hour: int = 10
-    # true only behind a proxy that sets X-Forwarded-For itself (Caddy does): the address it appended is used
-    trust_forwarded_for: bool = False
+    # Host name or address of the proxy in front of the api. X-Forwarded-For is believed only when the request comes from
+    # there: everybody else could write any address into it and get around the limits. Empty = no proxy.
+    trusted_proxy: str = ""
 
     # --- agent ---
     # The vendor is a setting. Empty = pick "anthropic" when its key is set, otherwise the agent answers "unavailable".

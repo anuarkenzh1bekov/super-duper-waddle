@@ -19,7 +19,7 @@ def healthz():
 def readyz(request: Request):
     try:
         request.app.state.db.check()
-    except Exception:  # noqa: BLE001 - any reason means "not ready"
+    except Exception:  # any reason means "not ready"
         logging.getLogger("af.api").warning("not ready: the database does not answer", exc_info=True)
         return problem(ErrorCode.SERVICE_UNAVAILABLE, 503)
     return {"status": "ready"}

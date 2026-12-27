@@ -17,12 +17,13 @@ from af_api.idempotency import run_idempotent, stored_answer
 from af_api.ratelimit import upload_limit
 from af_api.repo import audit, consent, matches, uploads
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, admin_only
 from af_common.ids import new_id
 from af_common.s3 import JOIN_SECONDS
 from af_contracts import ErrorCode
 
-router = APIRouter(prefix="/v1", tags=["uploads"])
+router = APIRouter(prefix="/v1", tags=["uploads"], route_class=RepeatingRoute)
 MAX_PARTS = 10_000
 # The store repeats the type to everybody who reads the object, so a client cannot choose any: a file that claims to be a
 # playlist or a page would be treated as one.
@@ -68,7 +69,7 @@ def _missing_scope(conn, match_id: uuid.UUID) -> str | None:
 def _abort_multipart(s3, key: str, upload_id: str) -> None:
     try:
         s3.abort_multipart(key, upload_id)
-    except Exception:  # noqa: BLE001 - best effort; the bucket lifecycle rule is the safety net
+    except Exception:  # best effort; MinIO removes old parts itself (MINIO_API_STALE_UPLOADS_EXPIRY)
         log.warning("parts of a failed upload were left; the storage removes them later", exc_info=True)
 
 
@@ -161,7 +162,7 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
     with db.tx() as conn:
         u = _session(conn, upload_id, lock=True)
         if u["status"] == "completed":  # repeated request
-            return {"asset_id": u["asset_id"], "status": "validating"}
+            return {"asset_id": u["asset_id"], "status": uploads.video_status(conn, u["asset_id"])}
         _require_open(u)
         reason = _missing_scope(conn, u["match_id"])
         if reason:
@@ -198,7 +199,7 @@ def complete_upload(upload_id: uuid.UUID, body: CompleteIn, request: Request, p:
             _remove_object(s3, u["s3_key"])
     try:  # after commit; on failure the file stays in validating, the scheduler picks it up
         request.app.state.tasks.validate_video(str(aid))
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.warning("the validation task was not sent; the scheduler will send it in a few minutes", exc_info=True,
                     extra={"asset_id": str(aid)})
     return {"asset_id": aid, "status": "validating"}
@@ -253,14 +254,14 @@ def _release(db, upload_id: uuid.UUID) -> None:
     try:
         with db.tx() as conn:
             uploads.release(conn, upload_id)
-    except Exception:  # noqa: BLE001 - the claim expires by itself
+    except Exception:  # the claim expires by itself
         log.warning("the upload stays blocked for %d min", COMPLETING.seconds // 60, exc_info=True)
 
 
 def _remove_object(s3, key: str) -> None:
     try:
         s3.delete(key)
-    except Exception:  # noqa: BLE001 - the prefix is removed together with the match
+    except Exception:  # the prefix is removed together with the match
         log.warning("a useless uploaded file was left in the storage", exc_info=True, extra={"key": key})
 
 

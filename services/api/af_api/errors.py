@@ -24,7 +24,7 @@ from af_contracts import ErrorCode
 log = logging.getLogger("af.api")
 
 STATUS = {
-    ErrorCode.UNAUTHENTICATED: 401, ErrorCode.FORBIDDEN: 403, ErrorCode.NOT_FOUND: 404,
+    ErrorCode.BAD_REQUEST: 400, ErrorCode.METHOD_NOT_ALLOWED: 405, ErrorCode.UNAUTHENTICATED: 401, ErrorCode.FORBIDDEN: 403, ErrorCode.NOT_FOUND: 404,
     ErrorCode.VALIDATION: 422, ErrorCode.CONSENT_REQUIRED: 422, ErrorCode.CSRF: 403,
     ErrorCode.RATE_LIMITED: 429, ErrorCode.CONFLICT: 409, ErrorCode.IDEMPOTENCY_MISMATCH: 422,
     ErrorCode.MATCH_NOT_READY: 409, ErrorCode.UPLOAD_TOO_LARGE: 413, ErrorCode.UPLOAD_STATE: 409,
@@ -89,11 +89,13 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http(request: Request, e: StarletteHTTPException):
-        code = {404: ErrorCode.NOT_FOUND, 401: ErrorCode.UNAUTHENTICATED,
-                403: ErrorCode.FORBIDDEN}.get(e.status_code)
+        code = {404: ErrorCode.NOT_FOUND, 401: ErrorCode.UNAUTHENTICATED, 403: ErrorCode.FORBIDDEN,
+                405: ErrorCode.METHOD_NOT_ALLOWED}.get(e.status_code)
         if code is None:
-            code = ErrorCode.VALIDATION if e.status_code < 500 else ErrorCode.INTERNAL
-        return answer(request, code, status=e.status_code, reason=str(e.detail))
+            code = ErrorCode.BAD_REQUEST if e.status_code < 500 else ErrorCode.INTERNAL
+        resp = answer(request, code, status=e.status_code, reason=str(e.detail))
+        resp.headers.update(e.headers or {})  # 405 names the methods that are allowed
+        return resp
 
     @app.exception_handler(psycopg.Error)
     async def _db(request: Request, e: psycopg.Error):

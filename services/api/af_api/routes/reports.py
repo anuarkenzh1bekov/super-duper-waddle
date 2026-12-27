@@ -9,12 +9,14 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from af_api import schemas
 from af_api.errors import ApiError
+from af_api.paging import after_number, page
 from af_api.repo import matches, periods, reports, runs
 from af_api.routes.matches import get_match_or_404
+from af_api.routing import RepeatingRoute
 from af_api.security import Principal, current_principal
 from af_contracts import ErrorCode
 
-router = APIRouter(prefix="/v1/matches/{match_id}", tags=["report"])
+router = APIRouter(prefix="/v1/matches/{match_id}", tags=["report"], route_class=RepeatingRoute)
 
 
 def _ser(rows):
@@ -63,10 +65,13 @@ def clips(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_
 
 
 @router.get("/tracks", response_model=schemas.TrackList)
-def tracks(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
+def tracks(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
+           limit: int = Query(200, ge=1, le=1000), cursor: str | None = None):
+    after = after_number(cursor)
     with request.app.state.db.tx(p.scope_for(match_id)) as conn:
         get_match_or_404(conn, p, match_id)
-        return {"items": reports.tracks(conn, match_id)}
+        rows = reports.tracks(conn, match_id, after=after, limit=limit + 1)
+    return page(rows, limit, "track_id")
 
 
 @router.get("/timeline", response_model=schemas.Timeline)
