@@ -274,6 +274,13 @@ def test_the_interval_is_named_by_its_times_and_not_by_a_length(monkeypatch):
     assert asked == ["5292.400%6001.400"]
 
 
+@pytest.mark.parametrize("last, start_s, ms", [("64.960000", 0.0, 64_960), ("66.360000", 1.4, 64_960), ("0.040000", 0.0, 40)])
+def test_the_end_does_not_lose_a_millisecond(monkeypatch, last, start_s, ms):
+    """64.96 * 1000 is 64959.99...: cut to a whole number, the time line of the match was one picture shorter."""
+    monkeypatch.setattr(validate, "run_child", lambda cmd, *, check, on_line: on_line(f"{last},{last}"))
+    assert prober(SimpleNamespace(url=None))._last_picture_ms("http://store/v", 65_000, start_s) == ms
+
+
 @needs_ffmpeg
 def test_two_attempts_find_the_same_end_of_a_copy_that_broke_off(tmp_path, match_files):
     name, seen = cut(match_files, "front.mp4", 0.5), []

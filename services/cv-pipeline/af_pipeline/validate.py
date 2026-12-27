@@ -227,7 +227,7 @@ class FfprobeProber:
                 raise ProbeUnavailable(f"ffprobe could not download the file: {e}") from e
             log.info("the end of the video cannot be looked at, the file is accepted by its header: %s", e)
             return None
-        return max(0, int((last - start_s) * 1000)) if last is not None else 0
+        return max(0, round((last - start_s) * 1000)) if last is not None else 0
 
     @staticmethod
     def _facts(data: dict[str, Any]) -> tuple[dict[str, Any], float]:
