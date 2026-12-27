@@ -189,3 +189,28 @@ def test_a_busy_agent_is_told_apart_from_a_missing_one(monkeypatch):
         HttpAgentClient(Settings()).ask(uuid.uuid4(), "q")
     r = problem(ErrorCode.AGENT_BUSY, STATUS[ErrorCode.AGENT_BUSY])
     assert r.status_code == 503 and int(r.headers["retry-after"]) > 0
+
+
+@pytest.mark.parametrize("raw,logged", [
+    ("203.0.113.7", "203.0.113.0/24"),
+    ("2001:db8:abcd:12:34::1", "2001:db8:abcd::/48"),
+    ("::ffff:198.51.100.9", "198.51.100.0/24"),  # an IPv4 address written as IPv6
+    ("testclient", "unknown"),  # not an address: nothing of it is logged
+])
+def test_the_access_log_keeps_the_network_of_a_visitor_and_not_the_address(raw, logged):
+    from af_api.observe import mask_ip
+
+    assert mask_ip(raw) == logged
+
+
+def test_the_rate_limiter_forgets_idle_keys_and_keeps_recent_ones():
+    from af_api.ratelimit import RateLimiter
+
+    now = [0.0]
+    limiter = RateLimiter(clock=lambda: now[0])
+    assert limiter.check("idle", 1, 60) == 0
+    now[0] = 99_000.0
+    assert limiter.check("recent", 1, 60) == 0
+    limiter.sweep()  # idle for more than a day: gone; hit a short while ago: kept
+    assert "idle" not in limiter._hits and "recent" in limiter._hits
+    assert limiter.check("recent", 1, 60) > 0  # the kept key still counts its hits

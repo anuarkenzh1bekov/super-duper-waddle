@@ -125,3 +125,15 @@ def test_guard_sweeps_idle_limiter_keys(monkeypatch):
     app.state.limiter._hits["ip:old"].clear()  # an idle key, as left behind by a one-time visitor
     TestClient(app).get("/v1/auth/me")
     assert "ip:old" not in app.state.limiter._hits
+
+
+def test_scope_of_one_match_is_its_own_id_for_the_admin_and_the_link_for_a_guest():
+    import uuid
+
+    from af_api.security import Principal
+
+    own, foreign = uuid.uuid4(), uuid.uuid4()
+    guest = Principal("share", own, uuid.uuid4())
+    # the path id is never the scope of a guest: a foreign path reads the own match, which the access check then refuses
+    assert guest.scope_for(foreign) == str(own)
+    assert Principal("admin").scope_for(foreign) == str(foreign)

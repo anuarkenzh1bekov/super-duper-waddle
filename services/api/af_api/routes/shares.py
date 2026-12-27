@@ -12,8 +12,17 @@ from pydantic import BaseModel, Field
 from af_api import schemas
 from af_api.errors import ApiError
 from af_api.observe import note
+from af_api.repo import audit, consent, matches, runs, sessions, shares
 from af_api.routes.matches import get_match_or_404
-from af_api.security import Principal, admin_only, create_session, now, resolve_principal, set_session_cookie
+from af_api.security import (
+    Principal,
+    admin_only,
+    create_session,
+    now,
+    resolve_principal,
+    resolve_principals,
+    set_session_cookie,
+)
 from af_common.ids import new_id
 from af_common.tokens import generate_token, hash_token
 from af_contracts import ErrorCode
@@ -33,10 +42,12 @@ def create_share(match_id: uuid.UUID, body: ShareIn, request: Request, p: Princi
     exp = now() + timedelta(days=body.days or s.share_link_default_days)
     with request.app.state.db.tx() as conn:
         get_match_or_404(conn, p, match_id)
-        conn.execute("insert into core.share_link (id, match_id, token_hash, created_by, expires_at)"
-                     " values (%s,%s,%s,%s,%s)", [lid, match_id, hash_token(token), p.subject, exp])
-        conn.execute("insert into core.audit_log (actor, action, match_id, details)"
-                     " values (%s,'share.create',%s,jsonb_build_object('link_id',%s::text))", [p.subject, match_id, str(lid)])
+        # the same lock as in core.withdraw_consent: a link is either closed by it or refused after it
+        matches.lock_shared(conn, match_id)
+        if "processing" not in consent.valid_scope(conn, match_id):  # a link shows the video to other people
+            raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "processing"})
+        shares.add(conn, lid, match_id, token_hash=hash_token(token), created_by=p.subject, expires_at=exp)
+        audit.record(conn, p.subject, "share.create", match_id, link_id=lid)
     # the token is shown once: the DB keeps only its hash
     return {"id": str(lid), "token": token, "expires_at": exp,
             "path": f"/v1/shared/{token}"}
@@ -46,21 +57,18 @@ def create_share(match_id: uuid.UUID, body: ShareIn, request: Request, p: Princi
 def list_shares(match_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
         get_match_or_404(conn, p, match_id)
-        rows = conn.execute("select id, created_at, expires_at, revoked_at from core.share_link"
-                            " where match_id=%s order by created_at desc", [match_id]).fetchall()
+        rows = shares.of_match(conn, match_id)
     return {"items": [{**r, "id": str(r["id"])} for r in rows]}
 
 
 @router.delete("/v1/share-links/{link_id}", response_model=schemas.ShareRevoked)
 def revoke_share(link_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
-        row = conn.execute("update core.share_link set revoked_at=now() where id=%s and revoked_at is null"
-                           " returning match_id", [link_id]).fetchone()
-        if not row:
+        match_id = shares.revoke(conn, link_id)
+        if not match_id:
             raise ApiError(ErrorCode.NOT_FOUND)
-        conn.execute("delete from core.session where share_link_id=%s", [link_id])
-        conn.execute("insert into core.audit_log (actor, action, match_id) values (%s,'share.revoke',%s)",
-                     [p.subject, row["match_id"]])
+        sessions.delete_of_link(conn, link_id)
+        audit.record(conn, p.subject, "share.revoke", match_id, link_id=link_id)
     return {"revoked": str(link_id)}
 
 
@@ -68,23 +76,26 @@ def revoke_share(link_id: uuid.UUID, request: Request, p: Principal = Depends(ad
 def exchange(token: str, request: Request):
     """Exchange the share link token for an HttpOnly cookie and redirect to a clean URL (the token leaves the URL)."""
     s = request.app.state.settings
-    known = resolve_principal(request)
+    known = {q.share_link_id for q in resolve_principals(request)}
     session = None
     with request.app.state.db.tx() as conn:
-        link = conn.execute("select id, match_id from core.share_link where token_hash=%s and revoked_at is null"
-                            " and expires_at > now()", [hash_token(token)]).fetchone()
+        link = shares.by_token(conn, hash_token(token))
         if not link:
             raise ApiError(ErrorCode.LINK_INVALID)
-        if not (known and known.share_link_id == link["id"]):  # the same link opened again keeps its session
-            session = create_session(conn, s, Principal("share", link["match_id"], link["id"]))
+        guest = Principal("share", link["match_id"], link["id"])
+        if link["id"] not in known:  # the same link opened again keeps its session
+            session = create_session(conn, s, guest)
     resp = RedirectResponse(f"{s.frontend_url}/matches/{link['match_id']}", status_code=303)
     if session:
-        set_session_cookie(resp, s, *session)
+        set_session_cookie(resp, s, guest, *session)
     resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
 
 
 _MEDIA = re.compile(r"^/media/(runs|matches)/([0-9a-f-]{36})/")
+# What the report shows (see /media): the video and the 2D viewer. Everything else under runs/ is internal data of the
+# stages, and matches/ holds the original upload. The run may be an older one: a stage from the cache keeps its files there.
+_FOR_GUESTS = re.compile(r"runs/[0-9a-f-]{36}/(proxy/a\d+/proxy\.mp4|viewer_chunks/a\d+/viewer/\w+\.json)", re.ASCII)
 
 
 def _refused(request: Request, status: int, reason: str) -> Response:
@@ -113,15 +124,17 @@ def media_auth(request: Request):
         match_id = ident
     else:
         with request.app.state.db.tx() as conn:
-            row = conn.execute("select match_id from perception.run where id=%s", [ident]).fetchone()
-        if not row:
+            run = runs.get(conn, ident)
+        if not run:
             return _refused(request, 403, "unknown run")
-        match_id = str(row["match_id"])
+        match_id = str(run["match_id"])
     if not p.can_access(match_id):
         return _refused(request, 403, "another match")
     key = unquote(uri.split("?")[0])[len("/media/"):]
     if ".." in key.split("/") or not key.startswith(f"{kind}/{ident}/"):  # encoded traversal
         return _refused(request, 403, "not a path of a media file")
+    if not p.is_admin and not _FOR_GUESTS.fullmatch(key):
+        return _refused(request, 403, "not a part of the report")
     signed = request.app.state.s3.sign_media_headers(key, method)
     return Response(status_code=200, headers={
         "X-Af-Authorization": signed["Authorization"], "X-Af-Date": signed["X-Amz-Date"],

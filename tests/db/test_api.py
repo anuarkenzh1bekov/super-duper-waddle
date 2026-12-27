@@ -1,12 +1,20 @@
 """API tests on a real DB (api_rw role) and S3 (moto): end-to-end flows, IDOR, share links, uploads."""
 
+import json
+import uuid
+
 import psycopg
 import pytest
 
+from af_agent.pg_backend import PgBackend
+from af_agent.planner import Agent
+from af_agent.store import PgStore
+from af_common.db import Database
 from af_common.tokens import hash_token
 from af_pipeline.validate import MockProber, validate_asset
 from tests.api_env import anon, consent, new_match, upload_video
 from tests.helpers import drive, seed_match
+from tests.unit.test_agent_planner import FakeLLM
 
 pytestmark = pytest.mark.db
 CORNERS = [{"image": [100, 100], "pitch": [0, 0]}, {"image": [1800, 120], "pitch": [10500, 0]},
@@ -174,13 +182,14 @@ def test_share_link_lifecycle_and_idor_matrix(env):
 
     # media access check for Caddy
     fwd = lambda m: {"x-forwarded-uri": f"/media/matches/{m}/video/x.bin"}  # noqa: E731
-    ok = guest.get("/internal/media-auth", headers=fwd(m1))
+    ok = admin.get("/internal/media-auth", headers=fwd(m1))
     assert ok.status_code == 200 and "Signature=" in ok.headers["x-af-authorization"]
+    assert guest.get("/internal/media-auth", headers=fwd(m1)).status_code == 403  # the original upload is not a report
     enc = {"x-forwarded-uri": f"/media/matches/{m1}/%2e%2e/{m2}/x"}
     assert guest.get("/internal/media-auth", headers=enc).status_code == 403
     assert guest.get("/internal/media-auth", headers=fwd(m2)).status_code == 403
-    assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run2}/proxy/a/proxy.mp4"}).status_code == 403
-    assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run1}/proxy/a/proxy.mp4"}).status_code == 200
+    assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run2}/proxy/a1/proxy.mp4"}).status_code == 403
+    assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/runs/{run1}/proxy/a1/proxy.mp4"}).status_code == 200
     assert guest.get("/internal/media-auth", headers={"x-forwarded-uri": f"/media/matches/{m1}/../{m2}/x"}).status_code == 403
     assert anon(env).get("/internal/media-auth", headers=fwd(m1)).status_code == 401
     assert admin.get("/internal/media-auth", headers=fwd(m2)).status_code == 200
@@ -255,6 +264,22 @@ def test_questions_flow_and_access_rules(env, pg):
     assert got["verdict"] == "confirmed" and got["match_id"] == ready
     assert [x["id"] for x in c.get(f"/v1/matches/{ready}/hypotheses").json()["items"]] == [hid]
     assert c.get("/v1/hypotheses/00000000-0000-0000-0000-0000000000bb").status_code == 404
+    # an answer with a failed extra step, computed and stored by the code of the agent itself
+    agent_db = Database(pg("agent_ro"), min_size=1, max_size=1)
+    agent_db.open()
+    try:
+        plan = {"kind": "descriptive", "steps": [{"tool": "aggregate", "flt": {}}, {"tool": "get_metric", "name": "nope"}]}
+        ans = Agent(FakeLLM(json.dumps(plan), "Done.")).ask("q", PgBackend(agent_db, ready))
+        store = PgStore(agent_db)
+        warned = store.create(ready, "q", None)
+        store.finish(warned, ans)
+    finally:
+        agent_db.close()
+    expected = [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric"},
+                {"code": "synthetic_data", "tool": None, "error": None}]
+    assert c.get(f"/v1/hypotheses/{warned}").json()["warnings"] == expected
+    listed = {x["id"]: x["warnings"] for x in c.get(f"/v1/matches/{ready}/hypotheses").json()["items"]}
+    assert listed == {hid: [], warned: expected}
     # share-link viewers can neither ask nor read answers
     token = c.post(f"/v1/matches/{ready}/share-links", json={}).json()["token"]
     guest = anon(env)
@@ -266,3 +291,24 @@ def test_questions_flow_and_access_rules(env, pg):
     assert c.delete(f"/v1/matches/{ready}").status_code == 202
     with psycopg.connect(pg(None), autocommit=True) as a:
         assert a.execute("select count(*) from agent.hypothesis where match_id=%s", [ready]).fetchone()[0] == 0
+
+
+def test_scope_of_one_match_hides_foreign_rows_from_a_guest(env):
+    """The read views are filtered by the scope of the transaction: a guest of match 1 who asks about match 2 gets no row,
+    and the admin's scope for match 2 shows match 2 only."""
+    from af_api.security import Principal
+
+    admin = env.client
+    m1, m2 = str(seed_match(env.pg)), str(seed_match(env.pg))
+    link = admin.post(f"/v1/matches/{m1}/share-links", json={"days": 7}).json()
+    guest = Principal("share", uuid.UUID(m1), uuid.UUID(link["id"]))
+
+    def visible(scope, match_id):
+        with env.app.state.db.tx(scope) as conn:
+            return conn.execute("select count(*) as n from read.match_context where match_id=%s",
+                                [match_id]).fetchone()["n"]
+
+    assert visible(guest.scope_for(m2), m2) == 0
+    assert visible(guest.scope_for(m2), m1) == 1
+    assert visible(Principal("admin").scope_for(m2), m1) == 0
+    assert visible(Principal("admin").scope_for(m2), m2) == 1

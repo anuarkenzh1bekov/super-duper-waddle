@@ -7,7 +7,8 @@ from pydantic import BaseModel, Field
 from af_api import schemas
 from af_api.errors import ApiError
 from af_api.ratelimit import client_ip, limited
-from af_api.security import Principal, create_session, current_principal, set_session_cookie
+from af_api.repo import audit, sessions
+from af_api.security import Principal, create_session, current_principal, session_ids, set_session_cookie
 from af_common.tokens import hash_token, verify_token
 from af_contracts import ErrorCode
 
@@ -29,23 +30,24 @@ def login(body: Login, request: Request):
     if not verify_token(body.token, s.admin_token_hash):
         limiter.record(key, 600)  # only failures count, so a legitimate login is never throttled by its own hits
         raise ApiError(ErrorCode.UNAUTHENTICATED)
+    admin = Principal("admin")
     with request.app.state.db.tx() as conn:
-        sid, exp = create_session(conn, s, Principal("admin"))
-        conn.execute("insert into core.audit_log (actor, action) values ('admin','auth.login')")
+        sid, exp = create_session(conn, s, admin)
+        audit.record(conn, "admin", "auth.login")
     resp = JSONResponse({"kind": "admin"})
-    set_session_cookie(resp, s, sid, exp)
+    set_session_cookie(resp, s, admin, sid, exp)
     return resp
 
 
 @router.post("/logout", response_model=schemas.Ok)
 def logout(request: Request):
     s = request.app.state.settings
-    sid = request.cookies.get(s.cookie_name)
-    if sid:
+    if sids := session_ids(request):
         with request.app.state.db.tx() as conn:
-            conn.execute("delete from core.session where id_hash=%s", [hash_token(sid)])
+            sessions.delete(conn, [hash_token(sid) for sid in sids])
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(s.cookie_name, path="/")
+    for name in (s.cookie_name, s.share_cookie_name):
+        resp.delete_cookie(name, path="/")
     return resp
 
 

@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from af_contracts import AnswerWarning
+
 Json = dict[str, Any]
 
 
@@ -80,10 +82,16 @@ class MatchOut(BaseModel):
     latest_run_id: uuid.UUID | None
     teams: list[Team]
     videos: list[Video]
+    synthetic: bool | None = None  # made-up data (placeholder stages), see Run
 
 
 class ConsentOut(BaseModel):
-    scope: list[str]
+    scope: list[str]  # what is allowed now
+
+
+class ConsentWithdrawn(ConsentOut):
+    canceled_runs: int
+    revoked_links: int
 
 
 # ---------- uploads ----------
@@ -125,9 +133,10 @@ class Run(BaseModel):
     id: uuid.UUID
     match_id: uuid.UUID
     status: str
-    purpose: str
+    purpose: str | None  # None for a guest
     label: str | None
-    warnings: list[Json]
+    warnings: list[Json] | None  # None for a guest
+    synthetic: bool  # true: placeholder stages made the data up, it is not recognized in the video
     created_at: dt.datetime
     started_at: dt.datetime | None
     finished_at: dt.datetime | None
@@ -145,12 +154,12 @@ class Stage(BaseModel):
     stage: str
     status: str
     gate: str | None
-    queue: str
-    attempt: int
-    failures: int
+    queue: str | None  # None for a guest
+    attempt: int | None
+    failures: int | None
     progress: float
     needs_input: Json | None
-    cached: bool
+    cached: bool | None
     error_code: str | None
 
 
@@ -214,6 +223,7 @@ class ReportMatch(BaseModel):
     pitch_width_cm: int
     teams: list[ReportTeam] | None
     active_run_id: uuid.UUID | None
+    synthetic: bool | None = None  # true: placeholder stages made the data up
 
 
 class TypeConfidence(BaseModel):
@@ -323,9 +333,15 @@ class Period(BaseModel):
     source: str | None
 
 
+class PeriodList(BaseModel):
+    items: list[Period]
+    events_outside: int  # events of the active run that lie in none of the periods (0 without periods)
+
+
 class Timeline(BaseModel):
     phases: list[Phase]
     periods: list[Period]
+    synthetic: bool | None = None  # made-up data, see Run
 
 
 class Media(BaseModel):
@@ -375,7 +391,7 @@ class Hypothesis(BaseModel):
     text_source: str | None
     answer_status: str | None
     assumptions: list[Any] | None
-    warnings: list[str]
+    warnings: list[AnswerWarning]
     error: Json | None
     llm_calls: int | None
     created_at: dt.datetime
@@ -388,3 +404,31 @@ class HypothesisOut(Hypothesis):
 
 class HypothesisList(BaseModel):
     items: list[Hypothesis]
+
+
+class ConsentRecord(BaseModel):
+    id: int
+    scope: list[str]
+    terms_version: str
+    accepted_by: str
+    guardian_consent: bool
+    has_minors: bool
+    note: str | None
+    accepted_at: dt.datetime
+
+
+class ConsentWithdrawalOut(BaseModel):
+    id: int
+    scope: list[str]
+    last_consent_id: int
+    requested_by: str
+    note: str | None
+    author: str
+    withdrawn_at: dt.datetime
+
+
+class ConsentState(BaseModel):
+    """What the admin sees: the valid scope now, every record and every withdrawal (records are never edited)."""
+    scope: list[str]
+    records: list[ConsentRecord]
+    withdrawals: list[ConsentWithdrawalOut]

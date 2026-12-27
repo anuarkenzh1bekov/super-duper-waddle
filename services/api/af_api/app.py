@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from af_api import errors, observe
 from af_api.agent_client import AgentClient, HttpAgentClient
-from af_api.observe import note
+from af_api.observe import mask_ip, note
 from af_api.ratelimit import RateLimiter, client_ip
 from af_api.security import CSRF_HEADER, csrf_ok
 from af_api.tasks import CeleryTaskSender, TaskSender
@@ -40,7 +40,7 @@ class _Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope, receive)
-        note(request, client=client_ip(request))
+        note(request, client=mask_ip(client_ip(request)))
         started = False
 
         async def tracked(message):
@@ -86,7 +86,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         setup_logging(s.log_level, s.log_format)
-        app.state.db = db or Database(s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max)
+        app.state.db = db or Database.of(s)
         try:
             if own_db:
                 app.state.db.open()
@@ -109,13 +109,13 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     # the last one added is the outermost: Observe > CORS > Guard > the app
     app.add_middleware(_Guard, settings=s)
     app.add_middleware(CORSMiddleware, allow_origins=s.cors_origins, allow_credentials=True,
-                       allow_methods=["GET", "POST", "DELETE"],
+                       allow_methods=["GET", "POST", "PUT", "DELETE"],
                        allow_headers=["content-type", "idempotency-key", "x-af-csrf", "authorization", "last-event-id",
                                       "x-request-id"],
                        expose_headers=["x-request-id", "retry-after"])
     observe.install(app)
 
-    from af_api.routes import auth, corrections, health, matches, questions, reports, runs, shares, uploads
-    for mod in (health, auth, matches, uploads, runs, corrections, reports, shares, questions):
+    from af_api.routes import auth, corrections, health, matches, periods, questions, reports, runs, shares, uploads
+    for mod in (health, auth, matches, uploads, runs, corrections, periods, reports, shares, questions):
         app.include_router(mod.router)
     return app

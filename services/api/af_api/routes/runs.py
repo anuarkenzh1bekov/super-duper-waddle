@@ -15,10 +15,11 @@ from pydantic import BaseModel, Field, model_validator
 from af_api import schemas
 from af_api.errors import ApiError
 from af_api.idempotency import run_idempotent
+from af_api.repo import audit, corrections, runs
 from af_api.routes.matches import get_match_or_404
 from af_api.security import Principal, admin_only, current_principal, resolve_principal
 from af_common.runs import create_run
-from af_contracts import STAGES, TERMINAL_KINDS, TERMINAL_RUN_STATUSES, ErrorCode, RunOverrides
+from af_contracts import STAGES, TERMINAL_KINDS, TERMINAL_RUN_STATUSES, ErrorCode, RunEventKind, RunOverrides
 from af_sports import plugin_version
 
 router = APIRouter(prefix="/v1", tags=["runs"])
@@ -65,25 +66,32 @@ class CalibrationIn(BaseModel):
 
 
 def _run_or_404(conn, p: Principal, run_id: uuid.UUID):
-    run = conn.execute("select * from perception.run where id=%s", [run_id]).fetchone()
+    run = runs.get(conn, run_id)
     if not run or not p.can_access(run["match_id"]):
         raise ApiError(ErrorCode.NOT_FOUND)
     return run
 
 
-def _run_json(run: dict) -> dict:
-    return {"id": str(run["id"]), "match_id": str(run["match_id"]), "status": run["status"],
-            "purpose": run["purpose"], "label": run["label"], "warnings": run["warnings"],
-            "created_at": run["created_at"], "started_at": run["started_at"], "finished_at": run["finished_at"]}
+def _run_json(run: dict, guest: bool = False) -> dict:
+    """A guest sees the status, the progress and whether the data is made up. How the run is made (its label, purpose,
+    warnings) stays with the admin."""
+    out = {"id": str(run["id"]), "match_id": str(run["match_id"]), "status": run["status"],
+           "created_at": run["created_at"], "started_at": run["started_at"], "finished_at": run["finished_at"],
+           "synthetic": run["synthetic"]}
+    if guest:
+        return {**out, "purpose": None, "label": None, "warnings": None}
+    return {**out, "purpose": run["purpose"], "label": run["label"], "warnings": run["warnings"]}
 
 
-def _stages_json(conn, run_id) -> list[dict]:
-    rows = conn.execute(
-        "select stage, status, gate, queue, attempt, failures, progress, needs_input, error,"
-        " (reused_from is not null) as cached from perception.stage_run where run_id=%s", [run_id]).fetchall()
+def _stages_json(conn, run_id, guest: bool = False) -> list[dict]:
     order = {s: i for i, s in enumerate(STAGES)}
     out = []
-    for r in sorted(rows, key=lambda r: order[r["stage"]]):
+    for r in sorted(runs.stages(conn, run_id), key=lambda r: order[r["stage"]]):
+        if guest:
+            out.append({"stage": r["stage"], "status": r["status"], "progress": r["progress"], "gate": None,
+                        "queue": None, "attempt": None, "failures": None, "needs_input": None, "cached": None,
+                        "error_code": None})
+            continue
         err = r["error"] or {}
         out.append({**{k: r[k] for k in ("stage", "status", "gate", "queue", "attempt", "failures", "progress",
                                          "needs_input", "cached")},
@@ -104,6 +112,7 @@ def start_run(match_id: uuid.UUID, body: RunIn, request: Request, p: Principal =
             rid = create_run(conn, match_id=match_id, purpose="production", label=body.label,
                              overrides=overrides, plugin_version=plugin_version(),
                              pipeline_version=s.pipeline_version, max_active=s.max_active_runs_per_match)
+            audit.record(conn, p.subject, "run.start", match_id, run_id=rid)
             return 202, {"run_id": str(rid)}
 
         status, resp = run_idempotent(request, conn, p, f"POST /matches/{match_id}/runs",
@@ -113,41 +122,38 @@ def start_run(match_id: uuid.UUID, body: RunIn, request: Request, p: Principal =
 
 @router.get("/matches/{match_id}/runs", response_model=schemas.RunList)
 def list_runs(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
-    with request.app.state.db.tx(p.scope) as conn:
+    with request.app.state.db.tx(p.scope_for(match_id)) as conn:
         get_match_or_404(conn, p, match_id)
-        rows = conn.execute("select r.*, (a.run_id = r.id) as is_active from perception.run r"
-                            " left join perception.active_run a on a.match_id = r.match_id"
-                            " where r.match_id=%s order by r.created_at desc", [match_id]).fetchall()
-    return {"items": [{**_run_json(r), "is_active": bool(r["is_active"])} for r in rows]}
+        rows = runs.of_match(conn, match_id)
+    return {"items": [{**_run_json(r, guest=not p.is_admin), "is_active": bool(r["is_active"])} for r in rows]}
 
 
 @router.get("/runs/{run_id}", response_model=schemas.RunOut)
 def get_run(run_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal)):
-    with request.app.state.db.tx(p.scope) as conn:
+    # the run and its stages are read from perception tables, not from read.*: no scope is needed here
+    with request.app.state.db.tx() as conn:
         run = _run_or_404(conn, p, run_id)
-        return {**_run_json(run), "stages": _stages_json(conn, run_id)}
+        return {**_run_json(run, guest=not p.is_admin), "stages": _stages_json(conn, run_id, guest=not p.is_admin)}
 
 
 @router.post("/runs/{run_id}/activate", response_model=schemas.RunActivated)
 def activate(run_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
         run = _run_or_404(conn, p, run_id)
-        conn.execute("select perception.activate_run(%s, %s, 'manual')", [run["match_id"], run_id])
-        conn.execute("insert into core.audit_log (actor, action, match_id, details) values (%s,'run.activate',%s,%s)",
-                     [p.subject, run["match_id"], json.dumps({"run_id": str(run_id)})])
+        runs.activate(conn, run["match_id"], run_id)
+        audit.record(conn, p.subject, "run.activate", run["match_id"], run_id=run_id)
         # corrections of the previous run were moved to this one; those without a matching event need a look
-        carried = conn.execute(
-            "select count(*) filter (where match_status='applied') as applied,"
-            " count(*) filter (where match_status='unmatched') as unmatched from core.correction"
-            " where run_id=%s and reverted_at is null", [run_id]).fetchone()
+        carried = corrections.carried_over(conn, run_id)
     return {"active_run_id": str(run_id), "corrections": carried}
 
 
 @router.post("/runs/{run_id}/cancel", response_model=schemas.Status)
 def cancel(run_id: uuid.UUID, request: Request, p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
-        _run_or_404(conn, p, run_id)
-        ok = conn.execute("select perception.cancel_run(%s) as ok", [run_id]).fetchone()["ok"]
+        run = _run_or_404(conn, p, run_id)
+        ok = runs.cancel(conn, run_id)
+        if ok:
+            audit.record(conn, p.subject, "run.cancel", run["match_id"], run_id=run_id)
     if not ok:
         raise ApiError(ErrorCode.CONFLICT, {"reason": "run_not_active"})
     return {"status": "canceled"}
@@ -158,17 +164,16 @@ def submit_calibration(match_id: uuid.UUID, body: CalibrationIn, request: Reques
                        p: Principal = Depends(admin_only)):
     with request.app.state.db.tx() as conn:
         get_match_or_404(conn, p, match_id)
-        waiting = conn.execute(
-            "select r.id from perception.run r join perception.stage_run s on s.run_id = r.id"
-            " where r.match_id=%s and s.stage='calibrate' and s.status='waiting_for_input'",
-            [match_id]).fetchall()
+        waiting = runs.waiting_for_calibration(conn, match_id)
         if not waiting:
             raise ApiError(ErrorCode.NO_INPUT_EXPECTED)
-        conn.execute("insert into core.manual_calibration (match_id, t_ms, points, author) values (%s,%s,%s,%s)",
-                     [match_id, body.t_ms, json.dumps([x.model_dump() for x in body.points]), p.subject])
-        for r in waiting:
-            conn.execute("select perception.provide_input(%s, 'calibrate')", [r["id"]])
-    return {"resumed_runs": [str(r["id"]) for r in waiting]}
+        runs.add_calibration(conn, match_id, t_ms=body.t_ms, points=[x.model_dump() for x in body.points],
+                             author=p.subject)
+        for run_id in waiting:
+            runs.resume_calibration(conn, run_id)
+        resumed = [str(run_id) for run_id in waiting]
+        audit.record(conn, p.subject, "calibration.submit", match_id, run_ids=resumed)
+    return {"resumed_runs": resumed}
 
 
 # ----------------------------------------------------------------------------- SSE
@@ -178,11 +183,11 @@ def _sse(kind: str, data: dict, event_id: int | None = None) -> str:
 
 
 class RunEventHub:
-    """One poller per api process instead of one DB poll per SSE client.
+    """News about all watched runs from one query per second, however many clients are connected.
 
-    Subscribers register a run id and get an ``asyncio.Event`` that fires when that run has a new
-    ``run_event`` row. The poller asks the DB for the newest event id of all watched runs in ONE query
-    per second, and a client touches the DB only when something actually happened.
+    Subscribers register a run id and get an ``asyncio.Event`` that fires when that run has a new ``run_event`` row, so
+    a client sees it within a second. The signal is only a hint: every client also reads the database by itself every
+    ``SSE_WAIT_S`` seconds, so a lost signal delays an event and never loses it.
     """
 
     def __init__(self, db, interval: float = 1.0) -> None:
@@ -194,9 +199,7 @@ class RunEventHub:
 
     def _latest(self, run_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
         with self.db.tx() as conn:
-            return {r["run_id"]: r["m"] for r in conn.execute(
-                "select run_id, max(id) as m from perception.run_event where run_id = any(%s) group by run_id",
-                [run_ids])}
+            return runs.last_event_ids(conn, run_ids)
 
     async def _loop(self) -> None:
         while True:
@@ -238,6 +241,22 @@ class RunEventHub:
                 self._seen.pop(run_id, None)
 
 
+# how a run is made: failed attempts, warnings, manual input. A guest gets the progress and the status
+ADMIN_KINDS = frozenset({RunEventKind.STAGE_RETRY, RunEventKind.STAGE_REQUEUED, RunEventKind.RUN_WARNING,
+                         RunEventKind.RUN_INPUT_RECEIVED})
+
+
+def _public(payload: dict, guest: bool) -> dict:
+    """Guests of a share link watch runs too: they get the progress and the status and nothing about how the run is made.
+    The text of an error can hold addresses, paths and file names, so it stays in the database and in the logs; the admin
+    gets the type, the same as ``error_code`` of a stage."""
+    if guest:
+        return {k: payload[k] for k in ("progress", "status") if k in payload}
+    if isinstance(payload.get("error"), dict):
+        return {**payload, "error": {"type": payload["error"].get("type")}}
+    return payload
+
+
 def _hub(request: Request) -> RunEventHub:
     hub = getattr(request.app.state, "run_hub", None)
     if hub is None:
@@ -255,25 +274,21 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
     """Server-sent events: a snapshot, then every event of the run until it ends. ``Last-Event-ID`` resumes."""
     db = request.app.state.db
     last_id = _last_event_id(request)
+    guest = not p.is_admin
 
     def check_and_snapshot():
         with db.tx() as conn:
-            # one consistent snapshot: status and max event id are read in one transaction
-            # (SET TRANSACTION is only allowed as the first statement, so no set_config scope here)
-            conn.execute("set transaction isolation level repeatable read")
+            runs.one_snapshot(conn)  # the status and the last event id must belong together
             run = _run_or_404(conn, p, run_id)
-            mx = conn.execute("select coalesce(max(id),0) as m from perception.run_event where run_id=%s",
-                              [run_id]).fetchone()["m"]
-            return {"run": _run_json(run), "stages": _stages_json(conn, run_id), "last_event_id": mx}
+            return {"run": _run_json(run, guest=guest), "stages": _stages_json(conn, run_id, guest=guest),
+                    "last_event_id": runs.last_event_id(conn, run_id)}
 
     def poll(after: int):
         """(is the run over, new events). The status is read first: the final event is committed together with it,
         so "over and nothing new" means that the client has seen everything."""
         with db.tx() as conn:
-            run = conn.execute("select status from perception.run where id=%s", [run_id]).fetchone()
-            events = conn.execute(
-                "select id, kind, stage, payload, at from perception.run_event where run_id=%s and id > %s"
-                " order by id limit 200", [run_id, after]).fetchall()
+            run = runs.get(conn, run_id)
+            events = runs.events_after(conn, run_id, after)
         return run is None or run["status"] in TERMINAL_RUN_STATUSES, events
 
     def still_allowed() -> bool:
@@ -305,7 +320,9 @@ async def run_events(run_id: uuid.UUID, request: Request, p: Principal = Depends
                 over, events = await asyncio.to_thread(poll, cursor)
                 for e in events:
                     cursor = e["id"]
-                    yield _sse(e["kind"], {"stage": e["stage"], "payload": e["payload"], "at": e["at"]}, e["id"])
+                    if guest and e["kind"] in ADMIN_KINDS:
+                        continue
+                    yield _sse(e["kind"], {"stage": e["stage"], "payload": _public(e["payload"], guest), "at": e["at"]}, e["id"])
                     if e["kind"] in TERMINAL_KINDS:
                         return
                 if events:

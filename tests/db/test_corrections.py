@@ -8,7 +8,7 @@ from psycopg.rows import dict_row
 
 from af_agent.pg_backend import PgBackend
 from af_pipeline.derived import refresh_metrics
-from tests.api_env import add_correction, events_of, ready_match
+from tests.api_env import ADMIN, add_correction, anon, events_of, ready_match
 from tests.helpers import drive, new_run
 
 pytestmark = pytest.mark.db
@@ -88,7 +88,7 @@ def test_metrics_follow_the_corrections(env):
     # the generated match may have no passes of this team: make one that failed and one that did not
     for e, outcome in zip(events_of(env, mid), ("fail", "success"), strict=False):
         r = corr(env, mid, action="edit", target_id=eid(e),
-                 payload={"type_code": "pass", "team_side": "A", "outcome": outcome})
+                 payload={"type_code": "pass", "team_side": "A", "outcome": outcome, "attrs": {}})
         assert r.status_code == 201
     passes = [e for e in events_of(env, mid) if e["type_code"] == "pass" and e["team_side"] == "A"]
     refresh_metrics(env.eng.db, limit=1000)  # what earlier tests left in this database
@@ -200,3 +200,136 @@ def test_run_needs_recorded_consent_for_processing(pg, env):
             create_run(conn, match_id=mid)
     assert e.value.sqlstate == "AF006"
     assert env.client.post(f"/v1/matches/{mid}/runs", json={}).json()["code"] == "consent_required"
+
+
+def _eff_event(env, mid, **want):
+    return next(e for e in events_of(env, mid) if all(e.get(k) == v for k, v in want.items()))
+
+
+def test_a_revert_waits_for_an_activation_and_names_the_copy_in_the_active_run(env, pg):
+    """The race of item 2: a revert that starts while another run is being activated waits for it. The correction now
+    belongs to an inactive run, so the answer is 409 with the copy in the active run, not a silent 200."""
+    import threading
+    import time
+
+    mid, _ = ready_match(env)
+    cid = add_correction(env, mid, action="delete", target_id=eid(events_of(env, mid)[0]))
+    rid2 = str(new_run(env.eng, mid))
+    assert drive(env.eng, rid2) == "succeeded"
+    holder = psycopg.connect(pg())
+    holder.execute("select perception.activate_run(%s, %s, 'manual')", [mid, rid2])  # holds the match until commit
+    headers = {"authorization": f"Bearer {ADMIN}"}
+    answer = {}
+    thread = threading.Thread(target=lambda: answer.update(r=anon(env).delete(f"/v1/corrections/{cid}", headers=headers)))
+    thread.start()
+    waiting = False
+    for _ in range(100):  # the revert must be blocked by the activation, not finish before it
+        with env.app.state.db.tx() as conn:
+            waiting = conn.execute("select count(*) as n from pg_stat_activity where datname = current_database()"
+                                   " and wait_event_type = 'Lock'").fetchone()["n"] > 0
+        if waiting:
+            break
+        time.sleep(0.05)
+    assert waiting
+    holder.commit()
+    holder.close()
+    thread.join(10)
+    with env.app.state.db.tx() as conn:
+        copy = conn.execute("select id from core.correction where match_id=%s and run_id=%s and reverted_at is null",
+                            [mid, rid2]).fetchone()["id"]
+    r = answer["r"]
+    assert r.status_code == 409, r.text
+    assert r.json()["params"] == {"reason": "correction_of_inactive_run", "current_id": copy}
+
+
+def test_two_reverts_at_the_same_time_are_one_revert(env, pg, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from af_api.repo import corrections as repo
+
+    mid, _ = ready_match(env)
+    cid = add_correction(env, mid, action="delete", target_id=eid(events_of(env, mid)[0]))
+    real, both_are_here = repo.revert, threading.Barrier(2, timeout=10)
+    monkeypatch.setattr(repo, "revert", lambda *a: (both_are_here.wait(), real(*a))[1])
+    headers = {"authorization": f"Bearer {ADMIN}"}
+    with ThreadPoolExecutor(2) as ex:
+        codes = list(ex.map(lambda _: anon(env).delete(f"/v1/corrections/{cid}", headers=headers).status_code, range(2)))
+    assert sorted(codes) == [200, 404]
+    with psycopg.connect(pg(None)) as c:
+        assert c.execute("select count(*) from core.audit_log where action='correction.revert' and match_id=%s",
+                         [mid]).fetchone() == (1,)
+
+
+def test_an_edit_replaces_the_attributes_and_the_correction_keeps_the_old_ones(env, pg):
+    mid, _ = ready_match(env)
+    ev = events_of(env, mid)[0]
+    r = corr(env, mid, action="edit", target_id=eid(ev), payload={"attrs": {}})
+    assert r.status_code == 201, r.text
+    assert _eff_event(env, mid, event_ref=ev["event_ref"])["attrs"] == {}
+    with psycopg.connect(pg()) as c:
+        before = c.execute("select before from core.correction where id=%s", [r.json()["id"]]).fetchone()[0]
+    assert before["attrs"] == ev["attrs"]
+    bad = corr(env, mid, action="edit", target_id=eid(ev), payload={"attrs": {"no_such_attribute": 1}})
+    assert bad.status_code == 422 and bad.json()["params"]["field"] == "payload.attrs.no_such_attribute"
+
+
+def test_a_new_type_must_accept_the_attributes_of_the_event_or_new_ones_come_along(env):
+    from af_sports import get_sport
+
+    mid, _ = ready_match(env)
+    ev = next(e for e in events_of(env, mid) if e["attrs"])
+    refuse = next(t.code for t in get_sport("football").event_types
+                  if t.code != ev["type_code"] and t.attr_errors(ev["attrs"]))
+    r = corr(env, mid, action="edit", target_id=eid(ev), payload={"type_code": refuse})
+    assert r.status_code == 422 and r.json()["params"]["reason"] == "attrs_of_other_type"
+    assert corr(env, mid, action="edit", target_id=eid(ev), payload={"type_code": refuse, "attrs": {}}).status_code == 201
+
+
+def test_an_added_event_has_a_period_that_contains_its_time(env):
+    mid, _ = ready_match(env)
+    pers = env.client.get(f"/v1/matches/{mid}/timeline").json()["periods"]
+    assert len(pers) >= 2
+    first, second = pers[0], pers[1]
+    bad = corr(env, mid, action="add", payload={"type_code": "pass", "t_ms": first["t_start_ms"] + 1000,
+                                                "period_no": second["period_no"]})
+    assert bad.status_code == 422 and bad.json()["params"]["field"] == "payload.period_no"
+    good = corr(env, mid, action="add", payload={"type_code": "pass", "t_ms": first["t_start_ms"] + 1000,
+                                                 "period_no": first["period_no"], "team_side": "A"})
+    assert good.status_code == 201, good.text
+
+
+def test_a_correction_waits_for_an_activation_and_lands_on_the_new_run(env, pg):
+    """A correction added while another run is being activated waits for it and lands on the run that is active after
+    the commit, never on the old one."""
+    import threading
+    import time
+
+    mid, rid1 = ready_match(env)
+    rid2 = str(new_run(env.eng, mid))
+    assert drive(env.eng, rid2) == "succeeded"
+    holder = psycopg.connect(pg())
+    holder.execute("select perception.activate_run(%s, %s, 'manual')", [mid, rid2])  # holds the match until commit
+    answer = {}
+    headers = {"authorization": f"Bearer {ADMIN}"}
+    body = {"action": "add", "payload": {"type_code": "pass", "t_ms": 5000, "team_side": "A"}}
+    thread = threading.Thread(target=lambda: answer.update(r=anon(env).post(
+        f"/v1/matches/{mid}/corrections", json=body, headers=headers)))
+    thread.start()
+    waiting = False
+    for _ in range(100):
+        with env.app.state.db.tx() as conn:
+            waiting = conn.execute("select count(*) as n from pg_stat_activity where datname = current_database()"
+                                   " and wait_event_type = 'Lock'").fetchone()["n"] > 0
+        if waiting:
+            break
+        time.sleep(0.05)
+    assert waiting, "the correction did not wait for the activation"
+    holder.commit()
+    holder.close()
+    thread.join(10)
+    r = answer["r"]
+    assert r.status_code == 201, r.text
+    with env.app.state.db.tx() as conn:
+        run_of = conn.execute("select run_id from core.correction where id=%s", [r.json()["id"]]).fetchone()["run_id"]
+    assert str(run_of) == rid2

@@ -9,6 +9,7 @@ path is logged without the query, and tokens in it are cut out. /metrics is serv
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import time
@@ -44,7 +45,8 @@ class Observe:
             return await self.app(scope, receive, send)
         given = Headers(scope=scope).get("x-request-id", "")
         request_id = given if _REQUEST_ID.fullmatch(given) else uuid.uuid4().hex
-        fields = scope["af_log"] = {}
+        fields: dict[str, Any] = {}
+        scope["af_log"] = fields
         start, answered, status = time.perf_counter(), None, 500
 
         async def send_out(message):
@@ -91,3 +93,16 @@ def install(app: FastAPI) -> None:
     @app.get("/metrics", include_in_schema=False)
     def metrics():
         return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
+
+
+def mask_ip(ip: str) -> str:
+    """The address as the access log keeps it: the /24 of an IPv4 address, the /48 of an IPv6 one. Enough to see where
+    traffic comes from, not enough to name a visitor. The rate limiter keeps the full address; this is only for logs."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:  # not an address at all (a test client, a unix socket): nothing of it is logged
+        return "unknown"
+    if addr.version == 6 and addr.ipv4_mapped is not None:  # ::ffff:203.0.113.7 is an IPv4 address
+        addr = addr.ipv4_mapped
+    prefix = 24 if addr.version == 4 else 48
+    return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
