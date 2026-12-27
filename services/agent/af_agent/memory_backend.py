@@ -20,6 +20,19 @@ class MemoryBackend:
     team_state_: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     version: int = 0
     our_side: str | None = "A"
+    is_synthetic: bool = False
+    pending: bool = False
+    allowed: bool = True
+
+    @property
+    def synthetic(self) -> bool:
+        return self.is_synthetic
+
+    def processing_allowed(self) -> bool:
+        return self.allowed
+
+    def metrics_pending(self) -> bool:
+        return self.pending
 
     def events(self) -> list[Event]:
         return list(self.events_)
@@ -38,9 +51,9 @@ class MemoryBackend:
                 d["scopes"].append(m["scope"])
         return list(out.values())
 
-    def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]:
+    def metrics(self, name: str, scope: str | None, team_side: str | None, limit: int) -> list[dict[str, Any]]:
         return [m for m in self.metrics_ if m["name"] == name and (scope is None or m["scope"] == scope)
-                and (team_side is None or m.get("team_side") == team_side)]
+                and (team_side is None or m.get("team_side") == team_side)][:limit]
 
     def team_state(self, team_side: str, t_ms: int) -> dict[str, Any] | None:
         return self.team_state_.get((team_side, (t_ms // 1000) * 1000))

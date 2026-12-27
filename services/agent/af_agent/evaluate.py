@@ -1,9 +1,12 @@
 """Evaluation: ask a set of questions and check that the answers were computed the right way.
 
-    python -m af_agent.evaluate --match <id>      # uses the model and the database from the settings
+    python -m af_agent.evaluate --match <id> [--tag ru]     # uses the model and the database from the settings
 
 Every question names what must be computed (``expect.uses``), so a model that gives the same plan to everything fails.
-Whether the numbers of a real match are right needs a match marked up by hand; that is not checked here."""
+Whether the numbers of a real match are right needs a match marked up by hand; that is not checked here.
+
+The unit tests run the same set with prepared plans instead of a model. That checks the way from a plan to an answer and
+that a wrong plan is noticed. It says nothing about how well a model understands the questions, in any language."""
 
 from __future__ import annotations
 
@@ -18,14 +21,21 @@ from typing import Any
 from af_agent.model import DataBackend
 from af_agent.planner import Agent, Answer
 from af_agent.verifier import show
-from af_agent.wording import facts, value_paths
+from af_agent.wording import facts, plain_results, value_paths
 
 QUESTIONS = Path(__file__).resolve().parents[3] / "evaluation" / "questions.json"
-NUMBER = re.compile(r"\d+(?:[.:]\d+)*")
+NUMBER = re.compile(r"\d+(?:[.,:]\d+)*")
 
 
 def load_questions(path: Path = QUESTIONS) -> list[dict[str, Any]]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    """A translation is a question of its own ("h01-ru") with the same expectation, so languages can be compared."""
+    items = []
+    for it in json.loads(path.read_text(encoding="utf-8")):
+        translations = it.pop("translations", {})
+        items.append({**it, "tags": [*it["tags"], "en"]})
+        items += [{**it, "id": f"{it['id']}-{lang}", "question": text, "tags": [*it["tags"], lang]}
+                  for lang, text in translations.items()]
+    return items
 
 
 def _contains(actual: Any, wanted: Any, our_side: str | None) -> bool:
@@ -41,19 +51,25 @@ def _contains(actual: Any, wanted: Any, our_side: str | None) -> bool:
     return actual == wanted
 
 
+def _numbers(text: str) -> set[str]:
+    return {n.replace(",", ".") for n in NUMBER.findall(text)}  # 27,8 and 27.8 are one number
+
+
 def _invented(ans: Answer, our_side: str | None) -> set[str]:
     """Numbers of the text that are neither in the results nor in what the code wrote about them."""
     known: set[str] = set()
     for r in ans.results.values():
-        known |= {n for p in value_paths(r["data"]) for n in NUMBER.findall(show(r, p))}
-        known |= set(NUMBER.findall(json.dumps(r["args"])))
+        known |= {n for p in value_paths(r["data"]) for n in _numbers(show(r, p))}
+        known |= _numbers(json.dumps(r["args"]))
         if r["tool"] == "compare_cohorts":
-            known |= set(NUMBER.findall(facts(r, our_side)))
-    return set(NUMBER.findall(ans.text or "")) - known
+            known |= _numbers(facts(r, our_side))
+        elif r["tool"] != "describe_data":
+            known |= _numbers(plain_results({r["result_id"]: r}, our_side))
+    return _numbers(ans.text or "") - known
 
 
 def _check(item: dict[str, Any], ans: Answer, our_side: str | None) -> list[str]:
-    exp, problems = item["expect"], []
+    exp, problems = item["expect"], list[str]()
     want = exp["status"]
     if ans.status == "error":
         return [f"status error: {ans.error}"]
@@ -75,8 +91,24 @@ def _check(item: dict[str, Any], ans: Answer, our_side: str | None) -> list[str]
     return problems
 
 
-def run_eval(agent: Agent, backend: DataBackend, items: list[dict[str, Any]]) -> dict[str, Any]:
-    failures, by_tag = [], defaultdict(lambda: [0, 0])
+# Categories of the question set, by the status the question expects. A refusal passes the "either" questions, so
+# they have a score of their own, so a model cannot pass them by answering or by refusing whatever comes.
+CATEGORY = {"answered": "answer", "unsupported": "refuse", "answered_or_unsupported": "either"}
+MIN_SCORE = 0.8  # each score must reach this; the defaults are the same for all three
+
+
+def run_eval(
+    agent: Agent,
+    backend: DataBackend,
+    items: list[dict[str, Any]],
+    *,
+    min_answer: float = MIN_SCORE,
+    min_refuse: float = MIN_SCORE,
+    min_either: float = MIN_SCORE,
+) -> dict[str, Any]:
+    failures: list[dict[str, Any]] = []
+    by_tag: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0])
+    scores: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0])
     for it in items:
         try:
             problems = _check(it, agent.ask(it["question"], backend), backend.our_side)
@@ -85,10 +117,28 @@ def run_eval(agent: Agent, backend: DataBackend, items: list[dict[str, Any]]) ->
         for tag in it["tags"]:
             by_tag[tag][1] += 1
             by_tag[tag][0] += not problems
+        cat = CATEGORY[it["expect"]["status"]]
+        scores[cat][1] += 1
+        scores[cat][0] += not problems
         if problems:
             failures.append({"id": it["id"], "question": it["question"], "problems": problems})
-    return {"n": len(items), "passed": len(items) - len(failures), "failures": failures,
-            "by_tag": {t: {"passed": a, "total": b} for t, (a, b) in sorted(by_tag.items())}}
+    rate = {c: (a / b if b else None) for c, (a, b) in scores.items()}
+    # a category that is not in the set (a --tag filter) is not applicable; an empty set never succeeds
+    answer_rate, refuse_rate, either_rate = rate.get("answer"), rate.get("refuse"), rate.get("either")
+    ok = (
+        len(items) > 0
+        and (answer_rate is None or answer_rate >= min_answer)
+        and (refuse_rate is None or refuse_rate >= min_refuse)
+        and (either_rate is None or either_rate >= min_either)
+    )
+    return {
+        "n": len(items),
+        "passed": len(items) - len(failures),
+        "failures": failures,
+        "ok": ok,
+        "scores": {c: {"passed": a, "total": b} for c, (a, b) in sorted(scores.items())},
+        "by_tag": {t: {"passed": a, "total": b} for t, (a, b) in sorted(by_tag.items())},
+    }
 
 
 def main() -> int:  # pragma: no cover - needs a real model and database
@@ -101,6 +151,10 @@ def main() -> int:  # pragma: no cover - needs a real model and database
     ap = argparse.ArgumentParser(description="Ask the question set about one processed match.")
     ap.add_argument("--match", required=True, help="id of a match that is ready")
     ap.add_argument("--questions", type=Path, default=QUESTIONS)
+    ap.add_argument("--tag", help="only the questions with this tag: a language (en, ru, kk) or a kind (hypothesis, injection)")
+    ap.add_argument("--min-answer", type=float, default=MIN_SCORE, help="least share of answerable questions answered right")
+    ap.add_argument("--min-refuse", type=float, default=MIN_SCORE, help="least share of questions to refuse that are refused")
+    ap.add_argument("--min-either", type=float, default=MIN_SCORE, help="least share of the other questions answered right")
     a = ap.parse_args()
     s = get_settings()
     setup_logging(s.log_level, s.log_format)
@@ -111,12 +165,18 @@ def main() -> int:  # pragma: no cover - needs a real model and database
     db = Database(s.database_url, min_size=1, max_size=2)
     db.open()
     try:
-        report = run_eval(Agent(llm, deadline_s=s.agent_deadline_seconds), PgBackend(db, a.match),
-                          load_questions(a.questions))
+        report = run_eval(
+            Agent(llm, deadline_s=s.agent_deadline_seconds),
+            PgBackend(db, a.match),
+            [q for q in load_questions(a.questions) if not a.tag or a.tag in q["tags"]],
+            min_answer=a.min_answer,
+            min_refuse=a.min_refuse,
+            min_either=a.min_either,
+        )
     finally:
         db.close()
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if not report["failures"] else 1
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":

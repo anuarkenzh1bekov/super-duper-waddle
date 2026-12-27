@@ -8,9 +8,11 @@ gives a number of one team to the other. Words are checked in the languages of t
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
+from af_agent.texts import text
 from af_common.hashing import stable_hash
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_-]+)\s*:\s*(\$(?:\.[A-Za-z0-9_]+|\[\d+\])+)\s*\}\}")
@@ -24,12 +26,16 @@ def _words(*groups: str) -> re.Pattern[str]:
 # which is "he" in Russian. Ordinals are allowed: "the second half", "во втором тайме".
 NUMBER_WORDS = _words(
     r"two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty|sixty|seventy",
-    r"eighty|ninety|hundreds?|thousands?|dozens?|percent|per cent|twice|thrice|doubled?|tripled?",
+    r"eighty|ninety|hundreds?|thousands?|dozens?|percent|per cent|twice|thrice|doubled?|tripled?|couple|pair\s+of",
+    r"every\s+(?:other|second|third|fourth|fifth|tenth)|(?:a|one)\s+(?:fif|six|seven|eigh|nin|ten)th",
+    r"(?:fif|six|seven|eigh|nin|ten)ths",
     r"два|две|двух|двум|двумя|двое|дважды|вдвое|три|тр[её]х|тр[её]м|тремя|трое|трижды|втрое|четыр\w+|пять|пяти|пятью",
     r"шесть|шести|шестью|семь|семи|семью|восемь|восьми|девять|девяти|десят\w+|\w+надцат\w+|двадцат\w+|тридцат\w+",
     r"сорок|сорока|девяност\w+|\w+десят\w*|сто|ста|двести|триста|(?:пять|шесть|семь|восемь|девять)сот|тысяч\w*",
-    r"процент\w*",
-    r"екі|үш|төрт|бес|алты|жеті|сегіз|тоғыз|жиырма|отыз|қырық|елу|алпыс|жетпіс|сексен|тоқсан|жүз|мың|пайыз\w*")
+    r"процент\w*|полтор\w*|сотн\w*|сотен|пар[ау]|(?:пол)?дюжин\w*",
+    r"кажд\w+\s+(?:втор|трет|четв[её]рт|пят|шест|седьм|восьм|девят|десят)\w*",
+    r"екі|үш|төрт|бес|алты|жеті|сегіз|тоғыз|жиырма|отыз|қырық|елу|алпыс|жетпіс|сексен|тоқсан|жүз|мың|пайыз\w*",
+    r"жарым|ширек\w*|ширег\w*|ондаған|жүздеген|әр(?:бір)?\s+(?:екінші|үшінші|төртінші|бесінші|оныншы)")
 
 # Words that state or hint at a verdict. The verdict is code's job.
 VERDICT_WORDS = re.compile(
@@ -41,6 +47,50 @@ VERDICT_WORDS = re.compile(
 OURS = _words(r"our|ours|we|us|наш\w*|мы|нас|нам|нами|біз\w*")
 OPPONENT = _words(r"opponents?|opposition|rivals?|other team|соперник\w*|противник\w*|қарсылас\w*")
 NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b")
+
+# Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
+# looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not.
+FOOTBALL_PHRASES = re.compile(
+    r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b|\bhalf[\s-]time\b"
+    r"|\b(?:в|на)?\s*(?:своей|чужой|первой|второй|финальной|последней|атакующей|защитной|средней)"
+    r"\s+(?:половин\w*|трети?\w*)(?:\s+пол[яеі]\w*)?"
+    r"|\bво\s+(?:первом|втором)\s+тайме\b|\bв\s+(?:первом|втором)\s+тайме\b"
+    r"|\bекінші\s+таймда\b|\bбірінші\s+таймда\b|\bөз\s+жартысында\b|\bқарсылас\s+жартысында\b",
+    re.IGNORECASE,
+)
+# Words for a part of something: half, third, twice, "in two", and their Russian and Kazakh forms.
+FRACTIONS = _words(
+    r"half|halves|third|thirds|quarter|quarters|double|doubled|triple|tripled|twice|thrice|most|majority|several",
+    r"половин\w*|треть\w*|четверт\w*|вдвое|втрое|дважды|трижды|пополам|в\s+два\s+раза|в\s+три\s+раза"
+    r"|большинств\w*|несколько|большая\s+часть",
+    r"жарт\w*|үштен\w*|төрттен\w*|екіге|екі\s+есе|үш\s+есе|көпшілік\w*|бірнеше",
+)
+
+# Words that compare. Comparisons are worded by code only ("42 % is far lower than 40 %" is refused). No list of words is
+# complete: the verdict and the numbers of both groups stand before the model's text, so a reader can see a wrong word.
+COMPARATIVE = re.compile(
+    r"\bthan\b|\bfar\b|\bfewer\b|\bgreater\b|\bhigher\b|\blower\b|\bbetter\b|\bworse\b|\bcompared\b"
+    r"|\bчем\b|\bвыше\b|\bниже\b|\bлучше\b|\bхуже\b|\bбольше\b|\bменьше\b|\bсильнее\b|\bслабее\b"
+    r"|\bпо\s+сравнению\b|\bв\s+отличие\b"
+    r"|\bгөрі\b|\bқараганда\b|\bартық\b|\bазырақ\b|\bкөбірек\b|\bжоғары\b|\bтөмен\b|\bсалыстыр\w*"
+    r"|\b(?:more|less|most|least|often|rarely|rather)\b|\bчаще\b|\bреже\b|\bдольше\b|\bбыстрее\b"
+    r"|\bжиі(?:рек)?\b|\bсирек\b"
+    r"|\bvs\b|\bversus\b|\bexceed\w*|\boutnumber\w*|\bratio\b|\bequal(?:s|ly)?\b|\bsimilar(?:ly)?\b"
+    r"|\b(?:is|are|was|were|be|been|stays?|stayed|falls?|fell|remains?|remained|just|well)\s+(?:above|below)\b"
+    r"|\bsame\s+as\b|\b(?:about|almost|roughly|nearly|exactly)\s+the\s+same\b|\bas\s+(?:many|much)\b"
+    r"|\bthe\s+same\s+(?:number|share|rate|amount|count)\b"
+    r"|\bпревы(?:ша|си)\w*|\bпревосход\w*|\bпревзош\w*|\bодинаков\w*|\bстолько\s+же\b|\bнаравне\b|\bсоотношени\w*"
+    r"|\bтак(?:ой|ая|ое|ие|их)?\s+же\b|\bчасто\b|\bредко\b|\bтогда\s+как\b"
+    r"|\bбірдей\b|\bасады\b|\bасып\s+түс\w*|\bарақатынас\w*",
+    re.IGNORECASE,
+)
+# Harmless alone, but between two numbers of one sentence they set one against the other: "ours {{A}}, but theirs {{B}}".
+CONTRAST = _words(
+    r"against|while|whereas|but|though|although|yet|unlike|same|like|above|below|over|under",
+    r"а|но|против|зато|однако|пока|хотя",
+    r"ал|бірақ|қарсы|тең|сияқты|секілді|дегенмен",
+)
+SENTENCE_END = re.compile(r"(?<=[.!?;\n])\s+")
 
 
 class VerifyError(ValueError):
@@ -75,36 +125,39 @@ def _clock(ms: float) -> str:
     return f"{int(ms) // 60_000}:{int(ms) // 1000 % 60:02d}"
 
 
-COUNTS = {"n", "k", "total", "n_samples", "period_no", "track_id"}
+COUNTS = {"n", "k", "total", "n_samples", "period_no", "track_id", "episodes", "clusters"}
 SHARES = {"rate", "confidence", "mean_conf", "low_conf_share"}
 
 
-def show(data: Any, path: str) -> str:
+def decimal(number: str, lang: str) -> str:
+    """Russian and Kazakh write 27,8 where English writes 27.8."""
+    return number if lang == "en" else number.replace(".", ",")
+
+
+def show(data: Any, path: str, lang: str = "en") -> str:
     """One value the way a person reads it: 66.7%, 4.5 pp, 40.0 m, 61:05."""
     chain = _walk(data, path)
     v, last = chain[-1], re.findall(r"\.([A-Za-z0-9_]+)", path)[-1]
     if v is None:
-        return "no data"
+        return text("no_data", lang)
     if isinstance(v, (dict, list)):
         raise VerifyError("not_a_value", path)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return str(v)
-    if last == "p_value":
-        return "<0.001" if v < 0.001 else f"{v:.3f}"
     if last in COUNTS:
-        return _number(v)
+        return decimal(_number(v), lang)
     if last.endswith("_pp"):
-        return f"{_number(v)} pp"
+        return f"{decimal(_number(v), lang)} {text('unit_pp', lang)}"
     unit = next((c["unit"] for c in reversed(chain) if isinstance(c, dict) and c.get("unit")), None)
     if last in SHARES or unit == "share":
-        return f"{v * 100:.1f}%"
+        return decimal(f"{v * 100:.1f}%", lang)
     if last.endswith("_ms") or unit == "ms":
         return _clock(v)
     if unit == "cm":
-        return f"{v / 100:.1f} m"
+        return f"{decimal(f'{v / 100:.1f}', lang)} {text('unit_m', lang)}"
     if unit == "cm2":
-        return f"{_number(v / 10_000)} m2"
-    return _number(v) + ("%" if unit == "%" else f" {unit}" if unit else "")
+        return f"{decimal(_number(v / 10_000), lang)} {text('unit_m2', lang)}"
+    return decimal(_number(v), lang) + ("%" if unit == "%" else f" {unit}" if unit else "")
 
 
 def _other(side: str | None) -> str | None:
@@ -135,7 +188,7 @@ def _check_teams(template: str, results: Mapping[str, Mapping[str, Any]], our_si
     refs = PLACEHOLDER.findall(template)
     marked = PLACEHOLDER.sub("\x00", template)
     i = 0
-    for sentence in re.split(r"(?<=[.!?;\n])\s+", marked):
+    for sentence in SENTENCE_END.split(marked):
         n = sentence.count("\x00")
         subjects = {_side_of(results[rid], path) for rid, path in refs[i:i + n]} - {None}
         i += n
@@ -148,8 +201,30 @@ def _check_teams(template: str, results: Mapping[str, Mapping[str, Any]], our_si
             raise VerifyError("wrong_team", f"the sentence is about team {named.pop()}, the numbers are not")
 
 
-def render(template: str, results: Mapping[str, Mapping[str, Any]], *, from_model: bool = False,
-           our_side: str | None = None) -> str:
+def _contrast(template: str) -> str | None:
+    """A word that sets two numbers of one sentence against each other."""
+    for sentence in SENTENCE_END.split(PLACEHOLDER.sub("\x00", template)):
+        if sentence.count("\x00") > 1 and (m := CONTRAST.search(sentence)):
+            return m.group(0)
+    return None
+
+
+def _quantity(text: str) -> str | None:
+    """A number in a form the digits and the number words do not show: a fraction sign (½), or a fraction word that is
+    not a football phrase."""
+    if m := FRACTIONS.search(FOOTBALL_PHRASES.sub(" ", text)):
+        return m.group(0)
+    return next((ch for ch in text if unicodedata.numeric(ch, None) is not None), None)
+
+
+def render(
+    template: str,
+    results: Mapping[str, Mapping[str, Any]],
+    *,
+    from_model: bool = False,
+    our_side: str | None = None,
+    lang: str = "en",
+) -> str:
     """Substitute the numbers. Raises VerifyError if the text has numbers of its own or broken references.
 
     ``from_model`` adds the checks that need words: numbers in words, a verdict, numbers of the wrong team."""
@@ -161,14 +236,20 @@ def render(template: str, results: Mapping[str, Mapping[str, Any]], *, from_mode
     if from_model:
         if m := NUMBER_WORDS.search(bare):
             raise VerifyError("bare_number", f"the word {m.group(0)!r}")
+        if q := _quantity(bare):
+            raise VerifyError("bare_number", f"the quantity {q!r}")
         if m := VERDICT_WORDS.search(bare):
             raise VerifyError("verdict_in_text", f"the word {m.group(0).strip()!r}")
+        if m := COMPARATIVE.search(bare):
+            raise VerifyError("comparison_in_text", f"the word {m.group(0)!r}")
+        if word := _contrast(template):
+            raise VerifyError("comparison_in_text", f"the word {word!r} between two numbers of one sentence")
 
     def sub(m: re.Match) -> str:
         rid, path = m.group(1), m.group(2)
         if rid not in results:
             raise VerifyError("unknown_result", rid)
-        return show(results[rid], path)
+        return show(results[rid], path, lang)
 
     text = PLACEHOLDER.sub(sub, template)
     if from_model:

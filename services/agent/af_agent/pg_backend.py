@@ -28,15 +28,18 @@ class PgBackend:
         self._types: list[str] | None = None
         self._version: int | None = None
 
-    def _q(self, sql: str, args: list | None = None) -> list[dict[str, Any]]:
+    def _q(self, sql: str, args: list | dict | None = None) -> list[dict[str, Any]]:
         with self.db.tx(self.match_id) as conn:
             conn.execute(f"set local statement_timeout = '{STATEMENT_TIMEOUT}'")
             return conn.execute(sql, args or []).fetchall()
 
     def _context(self) -> dict[str, Any]:
         if self._ctx is None:
-            rows = self._q("select sport, pitch_length_cm, pitch_width_cm, active_run_id, teams "
-                           "from read.match_context where match_id = %s", [self.match_id])
+            rows = self._q(
+                "select sport, pitch_length_cm, pitch_width_cm, active_run_id, teams, synthetic "
+                "from read.match_context where match_id = %s",
+                [self.match_id],
+            )
             if not rows:
                 raise LookupError("match is not visible in this scope")
             self._ctx = rows[0]
@@ -54,6 +57,20 @@ class PgBackend:
     @property
     def our_side(self) -> str | None:
         return next((t["side"] for t in self._context()["teams"] or [] if t["is_ours"]), None)
+
+    @property
+    def synthetic(self) -> bool:
+        return self._context()["synthetic"] is True
+
+    def processing_allowed(self) -> bool:
+        """Read fresh on every call: consent can be withdrawn while a question is answered. No row means no access."""
+        rows = self._q("select processing_allowed from read.match_context where match_id = %s", [self.match_id])
+        return bool(rows) and rows[0]["processing_allowed"] is True
+
+    def metrics_pending(self) -> bool:
+        """Read fresh: the scheduler finishes the recalculation while the question is answered."""
+        rows = self._q("select pending_recalculation from read.match_context where match_id = %s", [self.match_id])
+        return bool(rows) and rows[0]["pending_recalculation"] is True
 
     @property
     def pitch_length_cm(self) -> int:
@@ -90,12 +107,13 @@ class PgBackend:
         return self._q("select name, min(unit) as unit, array_agg(distinct scope order by scope) as scopes "
                        "from read.metrics_effective where match_id = %s group by name order by name", [self.match_id])
 
-    def metrics(self, name: str, scope: str | None, team_side: str | None) -> list[dict[str, Any]]:
-        rows = self._q("select name, scope, team_side, track_id, period_no, value, unit, n_samples, ci_low, ci_high "
-                       "from read.metrics_effective where match_id = %s and name = %s "
-                       "order by scope, team_side, track_id limit 200", [self.match_id, name])
-        return [r for r in rows if (scope is None or r["scope"] == scope)
-                and (team_side is None or r["team_side"] == team_side)]
+    def metrics(self, name: str, scope: str | None, team_side: str | None, limit: int) -> list[dict[str, Any]]:
+        return self._q("select name, scope, team_side, track_id, period_no, value, unit, n_samples, ci_low, ci_high "
+                       "from read.metrics_effective where match_id = %(match)s and name = %(name)s "
+                       "and (%(scope)s::text is null or scope = %(scope)s) "
+                       "and (%(side)s::text is null or team_side = %(side)s) "
+                       "order by scope, team_side, track_id, period_no limit %(limit)s",
+                       {"match": self.match_id, "name": name, "scope": scope, "side": team_side, "limit": limit})
 
     def team_state(self, team_side: str, t_ms: int) -> dict[str, Any] | None:
         if self._state is None:
@@ -106,9 +124,11 @@ class PgBackend:
         return self._state.get((team_side, (t_ms // 1000) * 1000))
 
     def correction_version(self) -> int:
-        """Changes whenever the active run or any field of an effective event changes, without reading core.*."""
+        """Changes whenever the active run, the periods or any field of an effective event change, without reading
+        core.*."""
         if self._version is None:
             events = [[e.ref, e.type_code, e.t_ms, e.team_side, e.period_no, e.outcome, e.confidence, e.x_att_cm,
-                       e.y_att_cm] for e in self.events()]
-            self._version = int(stable_hash([self.active_run_id, events])[:12], 16)
+                       e.y_att_cm, e.attrs] for e in self.events()]
+            periods = [[p.period_no, p.t_start_ms, p.t_end_ms] for p in self.periods()]
+            self._version = int(stable_hash([self.active_run_id, events, periods])[:12], 16)
         return self._version

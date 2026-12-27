@@ -4,6 +4,7 @@ from af_agent.memory_backend import MemoryBackend
 from af_agent.model import CohortSpec, Event, EventFilter, Period, Predicate, ToolError
 from af_agent.toolbox import ToolBox
 from af_agent.verifier import render
+from af_agent.wording import plain_results
 
 PERIODS = [Period(1, 0, 300_000), Period(2, 300_000, 600_000)]
 LOSS = EventFilter(types=["possession_loss"])
@@ -94,7 +95,7 @@ def test_compare_cohorts_confirms_a_real_effect():
     d = r.data
     assert d["group"]["rate"] == 0.75 and d["baseline"]["rate"] == 0.25
     assert d["verdict"] == "confirmed" and d["reason"] == "effect_above_threshold"
-    assert d["diff_pp"] == pytest.approx(50.0) and d["ci_low_pp"] > 0 and d["p_value"] < 0.001
+    assert d["diff_pp"] == pytest.approx(50.0) and d["ci_low_pp"] > 0 and "p_value" not in d
     text = render("Group {{%s:$.data.group.rate}} vs baseline {{%s:$.data.baseline.rate}}, verdict {{%s:$.data.verdict}}"
                   % ((r.result_id,) * 3), {r.result_id: r.as_dict()})
     assert text == "Group 75.0% vs baseline 25.0%, verdict confirmed"
@@ -171,6 +172,18 @@ def test_list_events_cap_and_truncation_flag():
     assert len(tb.list_events(EventFilter(), limit=500).event_refs) == 50
     r = tb.aggregate(EventFilter())
     assert r.n == 300 and r.truncated is True and len(r.event_refs) == 200
+    assert r.warnings == []  # only the references are cut, the count itself is complete
+
+
+def test_a_list_that_shows_a_part_says_so():
+    ev = [Event(f"e:{i}", "pass", i * 10, "A", 1, None, 0.9) for i in range(8)]
+    tb = ToolBox(MemoryBackend("football", ev, PERIODS))
+    for tool in (tb.list_events, tb.to_clips):
+        part, full = tool(EventFilter(), limit=5), tool(EventFilter(), limit=20)
+        assert part.truncated and part.warnings == ["more_found_than_listed"]
+        assert not full.truncated and full.warnings == []
+        assert "a part of what was found" in plain_results({part.result_id: part.as_dict()}, "A")
+        assert "a part of what was found" not in plain_results({full.result_id: full.as_dict()}, "A")
 
 
 def test_metric_and_state():
@@ -208,8 +221,19 @@ def test_groups_must_be_measured_in_the_same_way():
 
 
 def test_share_of_successful_events_can_be_compared():
-    ev = [Event(f"p{i}", "pass", i * 1000, "A", 1 if i < 100 else 2, "success" if i % 100 < (90 if i < 100 else 50)
-                else "fail", 0.9) for i in range(200)]
+    # the outcomes are spread over the passes: a block of failures in ten seconds would count as one episode
+    ev = [
+        Event(
+            f"p{i}",
+            "pass",
+            i * 1000,
+            "A",
+            1 if i < 100 else 2,
+            "success" if (i * 37) % 100 < (90 if i < 100 else 50) else "fail",
+            0.9,
+        )
+        for i in range(200)
+    ]
     ev.append(Event("x", "pass", 250_000, "A", 2, None, 0.9))  # the outcome is unknown: not counted
 
     def in_period(n):

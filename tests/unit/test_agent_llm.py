@@ -40,12 +40,14 @@ def reply(status, body=None):
 
 def claude(handler, seen, **kw):
     s = Settings(llm_provider="anthropic", llm_api_key=KEY, **kw)
-    return AnthropicProvider(s, client=anthropic.Anthropic(api_key=KEY, max_retries=0, http_client=http(handler, seen, httpx2)))
+    return AnthropicProvider(
+        s, client=anthropic.Anthropic(api_key=KEY, max_retries=0, http_client=http(handler, seen, httpx2))
+    )
 
 
 def compatible(handler, seen, **kw):
     s = Settings(llm_provider="openai_compatible", llm_model="local", llm_base_url="http://llm:1/v1/", **kw)
-    return OpenAICompatibleProvider(s, client=http(handler, seen), pause_s=0)
+    return OpenAICompatibleProvider(s, client=http(handler, seen))
 
 
 def test_anthropic_request_and_answer():
@@ -112,10 +114,21 @@ def test_unusable_answers_get_a_reason(make, body, reason):
     assert e.value.reason == reason
 
 
-def test_compatible_provider_tries_once_more_after_a_temporary_failure():
-    replies = [httpx.Response(503), httpx.Response(200, json=chat("ok"))]
+@pytest.mark.parametrize("make", [claude, compatible])
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_provider_makes_one_request_and_leaves_the_repeating_to_the_planner(make, status):
+    """Every request sends the data of the match, so the consent has to be read before each one."""
     seen = []
-    assert compatible(lambda request, lib: replies[len(seen) - 1], seen).complete("s", "u") == "ok" and len(seen) == 2
+    with pytest.raises(LLMError):
+        make(reply(status), seen).complete("s", "u")
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("left, expected", [(None, 60), (30, 30), (500, 60)])
+def test_a_request_gets_the_time_left_but_not_more_than_the_limit_of_one_call(left, expected):
+    seen = []
+    compatible(reply(200, chat()), seen, llm_timeout_seconds=60).complete("s", "u", timeout_s=left)
+    assert seen[0].extensions["timeout"]["read"] == expected
 
 
 @pytest.mark.parametrize("kw, why", [

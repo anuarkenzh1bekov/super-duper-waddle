@@ -10,13 +10,15 @@ from collections import defaultdict
 from typing import Any
 
 from af_agent.model import CohortSpec, DataBackend, Event, EventFilter, ToolError, ToolResult
-from af_agent.verdict import VerdictPolicy, add_quality_caveat, decide_proportions, with_sensitivity
+from af_agent.verdict import Arm, VerdictPolicy, add_quality_caveat, arm_of, decide_arms, with_sensitivity
 from af_agent.verifier import result_id
 from af_sports import get_sport
 
 MAX_ROWS = 200
 MAX_CALLS = 12
 LOW_CONF = 0.5
+OUTCOME_CLUSTER_GAP_MS = 10_000  # outcome_is has no window: triggers this close share an episode
+MORE_FOUND = "more_found_than_listed"  # rows of the data are missing, not only references to events
 FIELD_UNITS = {"confidence": "share", "t_ms": "ms", "x_att_cm": "cm", "y_att_cm": "cm"}
 STATE_UNITS = {"centroid_x_cm": "cm", "centroid_y_cm": "cm", "def_line_cm": "cm", "width_cm": "cm", "depth_cm": "cm",
                "hull_area_cm2": "cm2"}
@@ -117,13 +119,15 @@ class ToolBox:
                 "mean_conf": (sum(e.confidence for e in events) / n) if n else None}
 
     def _finish(self, tool: str, args: dict, data: dict, events: list[Event], *, n: int | None = None,
-                refs: list[str] | None = None, warnings: list[str] | None = None) -> ToolResult:
+                refs: list[str] | None = None, warnings: list[str] | None = None,
+                rows_cut: bool = False) -> ToolResult:
         shown = refs if refs is not None else [e.ref for e in events]
         scope = {"sport": self.b.sport}
         res = ToolResult(
             result_id=result_id(tool, args, scope, self.b.correction_version()), tool=tool, scope=scope,
             args=args, data=data, n=len(events) if n is None else n, quality=self._quality(events),
-            event_refs=shown[:MAX_ROWS], truncated=len(shown) > MAX_ROWS, warnings=warnings or [])
+            event_refs=shown[:MAX_ROWS], truncated=rows_cut or len(shown) > MAX_ROWS,
+            warnings=[*(warnings or []), *([MORE_FOUND] if rows_cut else [])])
         self.results[res.result_id] = res
         return res
 
@@ -147,9 +151,8 @@ class ToolBox:
             raise ToolError("bad_aggregate", {"ops": ["count", "share", "mean"],
                                               "group_by": ["type_code", "team_side", "period_no"]})
         sel = self._select(flt)
-        if op == "mean":
-            if field not in FIELD_UNITS:
-                raise ToolError("bad_aggregate", {"field": field, "known": sorted(FIELD_UNITS)})
+        if op == "mean" and field not in FIELD_UNITS:
+            raise ToolError("bad_aggregate", {"field": field, "known": sorted(FIELD_UNITS)})
         # groups without events are shown too: "0 shots" is an answer, a missing row is not
         expected = {"team_side": [flt.team_side] if flt.team_side else ["A", "B"], "type_code": flt.types or [],
                     "period_no": [flt.period_no] if flt.period_no else list(self._periods), None: ["all"]}[group_by]
@@ -157,19 +160,19 @@ class ToolBox:
         for e in sel:
             key = getattr(e, group_by) if group_by else "all"
             groups.setdefault("unknown" if key is None else key, []).append(e)
-        rows = {}
+        rows: dict[str, float | None] = {}
         for key, evs in groups.items():
             if op == "count":
                 rows[str(key)] = len(evs)
             elif op == "share":
                 rows[str(key)] = len(evs) / len(sel) if sel else None
             else:
-                vals = [getattr(e, field) for e in evs if getattr(e, field) is not None]
+                vals = [v for e in evs if (v := getattr(e, str(field))) is not None]
                 rows[str(key)] = sum(vals) / len(vals) if vals else None
         args = {"flt": _args(flt), "op": op, "group_by": group_by, "field": field}
         data = {"rows": dict(sorted(rows.items())), "total": len(sel)}
         if op != "count":
-            data["unit"] = "share" if op == "share" else FIELD_UNITS[field]
+            data["unit"] = "share" if op == "share" else FIELD_UNITS[str(field)]
         return self._finish("aggregate", args, data, sel)
 
     def _ordered(self, flt: EventFilter, order_by: str) -> list[Event]:
@@ -184,18 +187,19 @@ class ToolBox:
         rows = [{"ref": e.ref, "type": e.type_code, "t_ms": e.t_ms, "team": e.team_side,
                  "outcome": e.outcome, "confidence": e.confidence} for e in sel[:limit]]
         return self._finish("list_events", {"flt": _args(flt), "order_by": order_by, "limit": limit}, {"rows": rows}, sel,
-                            refs=[e.ref for e in sel[:limit]])
+                            refs=[e.ref for e in sel[:limit]], rows_cut=len(sel) > limit)
 
     def _counted(self, spec: CohortSpec, pool: list[Event] | None = None) -> dict[str, Any]:
         """Split the events of the group into counted (yes), not counted (no) and left out (censored)."""
-        triggers, last_kept = [], {}
+        triggers: list[Event] = []
+        last_kept: dict[str | None, int] = {}
         for e in self._select(spec.trigger, pool):
             key = e.team_side
             if spec.dedupe_ms and key in last_kept and e.t_ms - last_kept[key] < spec.dedupe_ms:
                 continue
             last_kept[key] = e.t_ms
             triggers.append(e)
-        if spec.outcome_is is not None:
+        if spec.predicate is None:  # then outcome_is is given, see CohortSpec
             known = [e for e in triggers if e.outcome is not None]
             return self._split(triggers, [e for e in known if e.outcome == spec.outcome_is],
                                [e for e in known if e.outcome != spec.outcome_is], [])
@@ -246,6 +250,45 @@ class ToolBox:
                 return m.min_effect
         return self.policy.min_effect_pp
 
+    def _clusters(self, group: CohortSpec, baseline: CohortSpec) -> tuple[dict[str, int], set[int]]:
+        """Triggers of one team and period form an episode when their windows overlap: a predicate chains them (each
+        is within the window of the one before). An outcome has no window: its episode takes the triggers within
+        10 s of its first trigger. Over both groups. A cluster with triggers of both groups is mixed: it is left
+        out of both, because one episode would count on each side."""
+        chained = group.predicate is not None
+        raw = {side: self._select(s.trigger) for side, s in (("group", group), ("baseline", baseline))}
+        pool = sorted(
+            [(e, side) for side in raw for e in raw[side]],
+            key=lambda x: (str(x[0].team_side), x[0].period_no or 0, x[0].t_ms, x[0].ref),
+        )
+        gap = max(OUTCOME_CLUSTER_GAP_MS if s.predicate is None else s.predicate.within_ms for s in (group, baseline))
+        cluster_of: dict[str, int] = {}
+        sides: dict[int, set[str]] = defaultdict(set)
+        cid, key, anchor, last = -1, None, 0, 0
+        for e, side in pool:
+            new_episode = key != (e.team_side, e.period_no) or e.team_side is None
+            if new_episode or e.t_ms - (last if chained else anchor) >= gap:
+                cid, anchor, key = cid + 1, e.t_ms, (e.team_side, e.period_no)
+            last = e.t_ms
+            cluster_of.setdefault(e.ref, cid)
+            sides[cid].add(side)
+        return cluster_of, {c for c, s in sides.items() if len(s) > 1}
+
+    def _arm(self, counted: dict[str, Any], cluster_of: dict[str, int], mixed: set[int]) -> tuple[Arm, int, int, int]:
+        """Effective counts of one group from its counted triggers. Also the counts the reader sees (without the mixed
+        episodes) and the number of triggers left out as mixed."""
+        per: dict[int, list[int]] = defaultdict(lambda: [0, 0])
+        left, yes_refs = 0, {e.ref for e in counted["yes"]}
+        for e in counted["yes"] + counted["no"]:
+            c = cluster_of[e.ref]
+            if c in mixed:
+                left += 1
+                continue
+            per[c][0] += 1
+            per[c][1] += e.ref in yes_refs
+        used_n = sum(m for m, _ in per.values())
+        return arm_of([(m, y) for m, y in per.values()]), sum(y for _, y in per.values()), used_n, left
+
     def compare_cohorts(self, group: CohortSpec, baseline: CohortSpec) -> ToolResult:
         self._spend()
         for s in (group, baseline):
@@ -257,33 +300,59 @@ class ToolBox:
         warnings = []
         if {e.ref for e in a["triggers"]} & {e.ref for e in b["triggers"]}:
             raise ToolError("groups_overlap", {"hint": "the baseline must not contain the group's events"})
-        v = decide_proportions(a["k"], a["n"], b["k"], b["n"], self.policy, min_effect_pp=min_effect_pp)
+        cluster_of, mixed = self._clusters(group, baseline)
+        arm_a, k_a, n_a, left_a = self._arm(a, cluster_of, mixed)
+        arm_b, k_b, n_b, left_b = self._arm(b, cluster_of, mixed)
+        if left_a or left_b:
+            warnings.append("mixed_clusters_excluded")
+        v = decide_arms(arm_a, arm_b, self.policy, min_effect_pp=min_effect_pp)
         events = a["triggers"] + b["triggers"]
         if a["n"] >= 1 and b["n"] >= 1:
             confident = [e for e in self._events if e.confidence >= LOW_CONF]
             a2, b2 = self._counted(group, confident), self._counted(baseline, confident)
-            v2 = decide_proportions(a2["k"], a2["n"], b2["k"], b2["n"], self.policy, min_effect_pp=min_effect_pp)
+            v2 = decide_arms(
+                self._arm(a2, cluster_of, mixed)[0],
+                self._arm(b2, cluster_of, mixed)[0],
+                self.policy,
+                min_effect_pp=min_effect_pp,
+            )
             v = with_sensitivity(v, v2)
         quality = self._quality(events)
         v = add_quality_caveat(v, quality["low_conf_share"], self.policy)
         if a["censored"] or b["censored"]:
             warnings.append("censored_windows_excluded")
-        data = {"group": {"k": a["k"], "n": a["n"], "rate": a["rate"]},
-                "baseline": {"k": b["k"], "n": b["n"], "rate": b["rate"]},
-                "diff_pp": v.diff_pp, "ci_low_pp": v.ci_low_pp, "ci_high_pp": v.ci_high_pp,
-                "p_value": v.p_value, "verdict": v.label, "reason": v.reason, "caveats": list(v.caveats),
-                "min_effect_pp": min_effect_pp, "policy_version": v.policy_version}
+        data = {
+            "group": {"k": k_a, "n": n_a, "rate": k_a / n_a if n_a else None, "episodes": arm_a.clusters},
+            "baseline": {"k": k_b, "n": n_b, "rate": k_b / n_b if n_b else None, "episodes": arm_b.clusters},
+            "diff_pp": v.diff_pp,
+            "ci_low_pp": v.ci_low_pp,
+            "ci_high_pp": v.ci_high_pp,
+            "verdict": v.label,
+            "reason": v.reason,
+            "caveats": list(v.caveats),
+            "min_effect_pp": min_effect_pp,
+            "policy_version": v.policy_version,
+        }
         args = {"group": _args(group), "baseline": _args(baseline)}
         return self._finish("compare_cohorts", args, data, events, refs=[e.ref for e in a["yes"]], warnings=warnings)
 
     def get_metric(self, name: str, *, scope: str | None = None, team_side: str | None = None) -> ToolResult:
         self._spend()
-        rows = self.b.metrics(name, scope, team_side)
+        # read first: a recalculation that finishes while the rows are read must not hide the warning
+        pending = ["metrics_pending"] if self.b.metrics_pending() else []
+        rows = self.b.metrics(name, scope, team_side, MAX_ROWS + 1)
         if not rows:
             raise ToolError("unknown_metric", {"name": name, "scope": scope, "team_side": team_side,
                                                "known": [m["name"] for m in self.b.metric_names()]})
-        return self._finish("get_metric", {"name": name, "scope": scope, "team_side": team_side},
-                            {"rows": rows[:MAX_ROWS]}, [], n=len(rows))
+        return self._finish(
+            "get_metric",
+            {"name": name, "scope": scope, "team_side": team_side},
+            {"rows": rows[:MAX_ROWS]},
+            [],
+            n=len(rows[:MAX_ROWS]),
+            rows_cut=len(rows) > MAX_ROWS,
+            warnings=pending,
+        )
 
     def state_at_events(self, flt: EventFilter, *, side: str = "own", shift_ms: int = 0,
                         field: str = "width_cm") -> ToolResult:
@@ -308,8 +377,10 @@ class ToolBox:
     def to_clips(self, flt: EventFilter, *, order_by: str = "time", limit: int = 20, before_ms: int = 4000,
                  after_ms: int = 6000) -> ToolResult:
         self._spend()
-        sel = self._ordered(flt, order_by)[:max(1, min(limit, 50))]
+        found = self._ordered(flt, order_by)
+        sel = found[:max(1, min(limit, 50))]
         clips = [{"event_ref": e.ref, "t_start_ms": max(0, e.t_ms - before_ms), "t_end_ms": e.t_ms + after_ms}
                  for e in sel]
         return self._finish("to_clips", {"flt": _args(flt), "order_by": order_by, "limit": limit,
-                                         "before_ms": before_ms, "after_ms": after_ms}, {"clips": clips}, sel)
+                                         "before_ms": before_ms, "after_ms": after_ms}, {"clips": clips}, sel,
+                            rows_cut=len(found) > len(sel))

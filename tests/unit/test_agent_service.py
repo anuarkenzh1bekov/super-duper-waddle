@@ -26,7 +26,7 @@ def test_markdown_fenced_plan_is_accepted_and_llm_outage_is_reported():
     assert ans.status == "answered"
 
     class Down:
-        def complete(self, s, u):
+        def complete(self, s, u, timeout_s=None):
             raise LLMError("down")
 
     assert Agent(Down()).ask("q", make()).error == {"code": "llm_unavailable", "reason": "down"}
@@ -34,7 +34,7 @@ def test_markdown_fenced_plan_is_accepted_and_llm_outage_is_reported():
 
 def test_llm_outage_during_wording_still_returns_computed_answer():
     class Flaky(FakeLLM):
-        def complete(self, s, u):
+        def complete(self, s, u, timeout_s=None):
             if self.replies:
                 return super().complete(s, u)
             raise LLMError("down")
@@ -83,7 +83,7 @@ def test_hypothesis_is_stored_answered_in_background_and_failures_never_stay_run
     assert row["status"] == "done" and row["answer"]["verdict"] == "confirmed"
 
     class Boom:
-        def complete(self, s, u):
+        def complete(self, s, u, timeout_s=None):
             raise ValueError("unexpected")
 
     store2 = MemoryStore()
@@ -99,7 +99,7 @@ def test_hypothesis_is_stored_answered_in_background_and_failures_never_stay_run
 
 def test_failed_answer_is_logged_with_the_cause_and_without_the_question(caplog):
     class Boom:
-        def complete(self, s, u):
+        def complete(self, s, u, timeout_s=None):
             raise ValueError("unexpected reply")
 
     store = MemoryStore()
@@ -139,7 +139,7 @@ def test_questions_over_the_limit_are_refused_at_once_and_places_are_given_back(
     gate, store = threading.Event(), MemoryStore()
 
     class Slow(FakeLLM):
-        def complete(self, s, u):
+        def complete(self, s, u, timeout_s=None):
             gate.wait(20)
             return super().complete(s, u)
 

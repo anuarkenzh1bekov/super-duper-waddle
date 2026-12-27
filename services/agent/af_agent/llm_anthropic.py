@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import anthropic
 
 from af_agent.llm import Call, http_reason
@@ -14,21 +16,29 @@ class AnthropicProvider:
     def __init__(self, s: Settings, client: anthropic.Anthropic | None = None) -> None:
         self.model = s.llm_model or DEFAULT_MODEL
         self.max_tokens = s.llm_max_tokens
-        self.effort = s.llm_effort
+        self.effort, self.timeout = s.llm_effort, s.llm_timeout_seconds
         key = s.llm_api_key.get_secret_value() or s.anthropic_api_key.get_secret_value()
-        self.client = client or anthropic.Anthropic(api_key=key, base_url=s.llm_base_url or None,
-                                                    timeout=s.llm_timeout_seconds, max_retries=1)
+        self.client = client or anthropic.Anthropic(
+            api_key=key, base_url=s.llm_base_url or None, timeout=s.llm_timeout_seconds, max_retries=0
+        )
 
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, system: str, user: str, timeout_s: float | None = None) -> str:
+        timeout = self.timeout if timeout_s is None else min(self.timeout, timeout_s)
         call = Call("anthropic", self.model)
-        extra = {"output_config": {"effort": self.effort}} if self.effort else {}
+        extra: dict[str, Any] = {"output_config": {"effort": self.effort}} if self.effort else {}
         try:
-            m = self.client.messages.create(model=self.model, max_tokens=self.max_tokens, system=system,
-                                            messages=[{"role": "user", "content": user}], **extra)
+            m = self.client.with_options(timeout=timeout).messages.create(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+                **extra,
+            )
         except anthropic.APIStatusError as e:
             body = e.body if isinstance(e.body, dict) else {}
-            error = body.get("error") if isinstance(body.get("error"), dict) else {}
-            raise call.failed(http_reason(e.status_code), str(error.get("message") or ""), http_status=e.status_code,
+            error = body.get("error")
+            message = str(error.get("message") or "") if isinstance(error, dict) else ""
+            raise call.failed(http_reason(e.status_code), message, http_status=e.status_code,
                               provider_request_id=e.request_id) from e
         except anthropic.APITimeoutError as e:
             raise call.failed("timeout") from e

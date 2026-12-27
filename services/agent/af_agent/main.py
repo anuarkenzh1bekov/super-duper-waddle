@@ -26,7 +26,7 @@ SWEEP_S = 60.0
 def create() -> FastAPI:
     s = get_settings()
     setup_logging(s.log_level, s.log_format)
-    db = Database(s.database_url, min_size=1, max_size=s.db_pool_max)  # DSN uses the agent_ro role
+    db = Database.of(s)  # DSN uses the agent_ro role
     store = PgStore(db)
     longest = s.agent_deadline_seconds + 2 * s.llm_timeout_seconds + 60  # a question cannot run longer than this
 

@@ -67,13 +67,16 @@ def create_app(settings: Settings, backend_factory: Callable[[str], DataBackend]
     def ask(body: AskIn):
         return dataclasses.asdict(agent.ask(body.question, backend_of(body.match_id)))
 
-    def _run(hypothesis_id: str, match_id: str, request_id: str, question: str, backend: DataBackend) -> None:
+    def _run(store: HypothesisStore, hypothesis_id: str, match_id: str, request_id: str, question: str,
+             backend: DataBackend) -> None:
         """Runs after the answer was sent, so nothing above it can report a failure: everything is logged here."""
         start = time.monotonic()
         with log_context(hypothesis_id=hypothesis_id, match_id=match_id, request_id=request_id):
             try:
                 a = agent.ask(question, backend)
-                store.finish(hypothesis_id, a)
+                if not store.finish(hypothesis_id, a):
+                    log.warning("the answer was not stored: the question was closed before it was answered")
+                    return
             except Exception:  # noqa: BLE001 - the cause goes to the log, the row gets a code
                 log.error("the question could not be answered", exc_info=True)
                 try:
@@ -99,7 +102,7 @@ def create_app(settings: Settings, backend_factory: Callable[[str], DataBackend]
             raise HTTPException(status_code=429)
         try:
             hid = store.create(str(body.match_id), body.question, getattr(backend, "active_run_id", None))
-            job = pool.submit(_run, hid, str(body.match_id), x_request_id[:100], body.question, backend)
+            job = pool.submit(_run, store, hid, str(body.match_id), x_request_id[:100], body.question, backend)
         except BaseException:
             slots.release()
             raise

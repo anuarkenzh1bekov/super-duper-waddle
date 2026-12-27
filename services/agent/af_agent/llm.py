@@ -1,7 +1,8 @@
 """The language model behind one small interface, so the vendor is a setting and not a decision in the code.
 
-A new vendor needs a class with ``complete(system, user) -> str`` that raises ``LLMError(reason)`` and a branch in
-``make_provider``."""
+A new vendor needs a class with ``complete(system, user, timeout_s)`` that makes one request and raises
+``LLMError(reason)``, and a branch in ``make_provider``. Repeating a failed request is not its job: the planner does it,
+because it has to check the consent and the time before every request."""
 
 from __future__ import annotations
 
@@ -23,8 +24,9 @@ class LLMError(Exception):
 
 
 class LLMProvider(Protocol):
-    def complete(self, system: str, user: str) -> str:
-        """Return the text of the model. Implementations hide the vendor."""
+    def complete(self, system: str, user: str, timeout_s: float | None = None) -> str:
+        """Make one request and return the text of the model. Implementations hide the vendor. ``timeout_s`` is the
+        time left for the whole question: the request never takes longer."""
 
 
 class Unavailable:
@@ -33,7 +35,7 @@ class Unavailable:
     def __init__(self, why: str) -> None:
         self.why = why
 
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, system: str, user: str, timeout_s: float | None = None) -> str:
         raise LLMError("not_configured")
 
 
