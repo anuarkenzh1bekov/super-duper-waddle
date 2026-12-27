@@ -361,15 +361,17 @@ def test_cancel_kills_the_whole_group_not_only_the_child():
     assert pids and not _alive(pids[0])
 
 
-def test_ffprobe_gets_none_of_the_secrets_of_the_worker(monkeypatch):
+def test_ffprobe_gets_none_of_the_secrets_of_the_worker(monkeypatch, tmp_path):
     """The uploaded file is untrusted and ffprobe reads it: it must not be able to read the keys of the worker."""
     from af_pipeline.validate import FfprobeProber
 
     monkeypatch.setenv("AF_S3_SECRET_KEY", "not-for-ffprobe")
-    ffprobe_says(monkeypatch, "", code="env >&2; exit 1")
-    with pytest.raises(ValueError) as e:
+    seen = tmp_path / "env"  # not the text of the error: that is cut, and secrets in it are masked
+    ffprobe_says(monkeypatch, "", code=f"env > '{seen}'; exit 1")
+    with pytest.raises(ValueError):
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
-    assert "PATH=" in str(e.value) and "not-for-ffprobe" not in str(e.value)
+    text = seen.read_text()
+    assert "PATH=" in text and "AF_S3_SECRET_KEY" not in text and "not-for-ffprobe" not in text
 
 
 @pytest.mark.parametrize("stderr, code", [("", "kill -9 $$"), ("Cannot allocate memory", "exit 1"), ("", "sleep 30")],
