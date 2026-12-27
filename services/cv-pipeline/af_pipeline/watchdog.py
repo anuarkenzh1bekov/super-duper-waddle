@@ -4,9 +4,9 @@
   limit: the worker is alive but the stage hangs. Both go back to ``pending`` and count as a failure (otherwise a stage
   that kills its worker would restart forever); once attempts run out the stage becomes ``failed``. The old attempt is
   fenced (its ``attempt`` grows on the next claim).
-  An old heartbeat alone proves nothing: while the database is away nobody can write one. So the watchdog has to see the
-  silence itself, for half of the timeout and with a database that answers. After an outage a living worker reports again
-  within that time.
+  An old row alone proves nothing: while the database is away nobody can write a heartbeat or save a result. So the
+  watchdog has to see the silence, or the stage over its limit, itself, for half of the timeout and with a database that
+  answers. After an outage a living worker reports again, or saves its finished work, within that time.
 * ``queued`` for too long. Age alone proves nothing: with one GPU worker a stage may wait for hours, so the message is
   sent again after a pause that doubles with every resend, also while the queue is busy. The pause keeps messages from
   piling up while no worker is alive. A duplicate message is harmless because a stage can only be claimed from ``queued``.
@@ -40,13 +40,14 @@ _ACTIVE = " and exists (select 1 from perception.run r where r.id = s.run_id" \
 class Watchdog:
     def __init__(self, db: Database, settings: Settings, clock: Callable[[], float] = time.monotonic) -> None:
         self.db, self.settings, self.clock = db, settings, clock
-        self._silent: dict[Any, tuple[Any, float]] = {}  # stage run id -> its last heartbeat, since when it has been watched
+        # (stage run id, column) -> its value, since when the watchdog has seen this value there
+        self._seen: dict[tuple[Any, str], tuple[Any, float]] = {}
 
     def sweep(self) -> dict[str, int]:
         try:
             return self._sweep()
         except Exception:
-            self._silent.clear()  # the database was away: no worker could report either, so the watch begins again
+            self._seen.clear()  # the database was away: no worker could report either, so the watch begins again
             raise
 
     def _sweep(self) -> dict[str, int]:
@@ -69,20 +70,29 @@ class Watchdog:
         return out
 
     def _dead(self, args: dict) -> list[dict]:
-        """Stages that are over their limit, and those whose silence was watched for long enough."""
+        """Stages whose silence, or whose time over the limit, was watched for long enough."""
         half = args["hb"] / 2
         with self.db.tx() as conn:  # from half of the timeout on, so that a dead worker is noticed right at its end
             rows = conn.execute(
-                f"select s.id, s.run_id, s.stage, s.heartbeat_at, {_SILENT} as silent, {_OVER_LIMIT} as over_limit"
+                f"select s.id, s.run_id, s.stage, s.heartbeat_at, s.attempt_started_at, {_SILENT} as silent, {_OVER_LIMIT} as over_limit"
                 " from perception.stage_run s where s.status='running'"
                 f" and (s.heartbeat_at < now() - make_interval(secs => %(half)s) or {_OVER_LIMIT}){_ACTIVE}"
                 " order by s.queued_at", {**args, "half": half}).fetchall()
-        now, before = self.clock(), self._silent
-        self._silent = {}
+        now, before = self.clock(), self._seen
+        self._seen = {}
+
+        def watched(sr: dict, column: str) -> bool:
+            value, since = before.get((sr["id"], column), (None, now))
+            self._seen[sr["id"], column] = (sr[column], since if value == sr[column] else now)
+            return now - self._seen[sr["id"], column][1] >= half
+
+        dead = []
         for sr in rows:
-            heartbeat, since = before.get(sr["id"], (None, now))
-            self._silent[sr["id"]] = (sr["heartbeat_at"], since if heartbeat == sr["heartbeat_at"] else now)
-        return [sr for sr in rows if sr["over_limit"] or sr["silent"] and now - self._silent[sr["id"]][1] >= half]
+            silent = watched(sr, "heartbeat_at") and sr["silent"]
+            late = sr["over_limit"] and watched(sr, "attempt_started_at")
+            if silent or late:
+                dead.append(sr)
+        return dead
 
 
 def _return_running(db: Database, sr: dict, args: dict) -> str | None:

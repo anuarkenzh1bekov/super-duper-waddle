@@ -63,8 +63,10 @@ class Database:
             max_size=max_size,
             connection_class=psycopg.Connection[Row],
             kwargs={"row_factory": dict_row, "connect_timeout": 5,
-                    # a server whose host is gone does not close the connection: without this a query waits two hours for it
+                    # A server whose host is gone does not close the connection. The first line is for a connection that waits
+                    # for an answer (two hours otherwise), the second for one whose query was never received (15 minutes).
                     "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
+                    "tcp_user_timeout": 30_000,
                     "options": f"-c statement_timeout={int(statement_timeout_s * 1000)}"
                                f" -c lock_timeout={int(lock_timeout_s * 1000)}"},
             # a connection that died with a restart of the server is replaced before anybody gets it

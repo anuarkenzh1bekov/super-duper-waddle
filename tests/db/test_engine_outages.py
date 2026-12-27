@@ -325,6 +325,47 @@ def test_the_watchdog_believes_only_the_silence_it_has_seen_itself(pg, make):
     assert stage_row(eng, rid, "probe")["error"]["type"] == "WorkerLost"
 
 
+def test_a_stage_at_its_limit_can_still_save_its_result_after_an_outage(pg, make, monkeypatch):
+    """The watchdog may be the first to reach the database again; the result is there and only waits for its next try."""
+    eng = make(heartbeat_timeout_seconds=100)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr = stage_run_id(eng, rid, "probe")
+    now, swept, real = [0.0], [], runner_mod.emit
+    dog = Watchdog(eng.db, eng.settings, clock=lambda: now[0])
+
+    def emit(conn, run_id, kind, stage=None, payload=None):
+        if kind == "stage.finished" and not swept:
+            swept.append(1)
+            raise psycopg.OperationalError("the database went away")
+        if kind == "stage.finished" and len(swept) == 1:
+            swept.append(2)
+        return real(conn, run_id, kind, stage, payload)
+
+    def pause(seconds):  # between two tries: the stage is over its limit by now, and the database is back
+        with eng.db.tx() as conn:
+            conn.execute("update perception.stage_run set attempt_started_at=now()-interval '1 day' where id=%s", [sr])
+        for now[0] in (0, 49):
+            assert dog.sweep()["requeued_running"] == 0
+
+    monkeypatch.setattr(runner_mod, "emit", emit)
+    monkeypatch.setattr(runner_mod.time, "sleep", pause)
+    assert eng.runner.run_stage(sr) == "succeeded" and swept == [1, 2]
+
+
+def test_a_stage_that_stays_over_its_limit_is_taken_although_its_worker_reports(pg, make):
+    eng, rid, last_heartbeat = silent_stage(pg, make, 0)
+    with eng.db.tx() as conn:
+        conn.execute("update perception.stage_run set attempt_started_at=now()-interval '1 day' where run_id=%s and stage='probe'", [rid])
+    now = [0.0]
+    dog = Watchdog(eng.db, eng.settings, clock=lambda: now[0])
+    assert dog.sweep()["requeued_running"] == 0
+    last_heartbeat(0)
+    now[0] = 50
+    assert dog.sweep()["requeued_running"] == 1
+    assert stage_row(eng, rid, "probe")["error"]["type"] == "StageTimeout"
+
+
 def test_a_dead_worker_is_noticed_when_the_timeout_ends_and_not_later(pg, make):
     eng, rid, _ = silent_stage(pg, make, 55)
     now = [0.0]
@@ -590,6 +631,7 @@ def test_a_database_that_vanished_without_a_word_is_noticed(pg):
         with db._pool.connection() as conn:
             p = conn.info.get_parameters()
             assert int(p["keepalives_idle"]) + int(p["keepalives_interval"]) * int(p["keepalives_count"]) <= 60
+            assert 0 < int(p["tcp_user_timeout"]) <= 60_000  # keepalives are not sent while a query is on its way
         # and when it is back, the pool must not sleep for longer than a worker may be silent
         assert db._pool.reconnect_timeout <= Settings().heartbeat_timeout_seconds / 2
     finally:

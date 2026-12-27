@@ -85,14 +85,15 @@ the cache key is made of it, and a stage that reads the result of another one fa
 
 * **State is in Postgres.** Redis carries only "run stage N" messages; if one is lost, the watchdog sends it again with
   growing pauses, also while the queue is busy with other stages. A message that comes twice is harmless.
-* **Attempts are fenced.** A worker claims a stage and gets an attempt number. It writes files under `runs/<run>/<stage>/a<N>/`
-  and commits with a compare-and-set on that number. A worker that was considered dead and comes back cannot commit. When the
-  commit is interrupted (a deadlock, a lost connection), only the commit is repeated and not the work; a result that was saved
-  although the answer was lost is recognized. Files of a failed attempt are removed. A worker that was killed cannot do that; what it leaves goes with the files of the run.
-* **Heartbeat.** A stage without a heartbeat for a minute goes back to work, if the watchdog has seen its silence for half of that
-  time while the database answered. So nobody is taken for dead because of an outage. After 3 failures the stage and the run fail; an
-  error that a retry cannot fix fails at once. Pauses between attempts grow. An error of memory is counted separately
-  (`resource_failures`), so that a stage can take a smaller batch next time.
+* **Attempts are fenced.** A worker claims a stage and gets an attempt number. It writes files under
+  `runs/<run>/<stage>/a<N>/` and commits with a compare-and-set on that number. A worker that was considered dead and comes
+  back cannot commit. When the commit is interrupted (a deadlock, a lost connection), only the commit is repeated and not the
+  work; a result that was saved although the answer was lost is recognized. Files of a failed attempt are removed. A worker
+  that was killed cannot do that; what it leaves goes with the files of the run.
+* **Heartbeat.** A stage without a heartbeat for a minute goes back to work, if the watchdog has seen its silence for half of
+  that time while the database answered. So nobody is taken for dead because of an outage. After 3 failures the stage and the
+  run fail; an error that a retry cannot fix fails at once. Pauses between attempts grow. An error of memory is counted
+  separately (`resource_failures`), so that a stage can take a smaller batch next time.
 * **Time limits.** A stage has 2 hours or its own limit from `AF_STAGE_TIMEOUTS`. The limit is written to the attempt when it
   starts, and the heartbeat and the watchdog read it there. The stage is asked to stop first; then come the soft and the hard
   limit of Celery and the watchdog. A result that is late is still accepted while its attempt is the current one.

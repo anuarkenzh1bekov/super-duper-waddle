@@ -202,7 +202,8 @@ ALLOWED_TEXTS = [
     "The third shot came late.", "It happened in the third period.", "The last quarter was calm.",
     "Это было в третьем периоде.", "Третья атака удалась.", "В четвертом эпизоде мяч ушел.",
     "В третьей четверти мы забили.", "В последней четверти было тихо.", "Третью четверть мы отдали.", "Our third-quarter press worked.",
-    "The fifth set was long.", "В пятой партии мы устали.", "Соңғы ширекте тыныш болды.", "Үшінші ширекте шабуыл болды.",
+    "The second half of the match was calm.", "In the last quarter of the game we pressed.", "Первая четверть была тихой.",
+    "Мы давили во второй половине матча.", "The fifth set was long.", "В пятой партии мы устали.", "Соңғы ширекте тыныш болды.", "Үшінші ширекте шабуыл болды.",
 ]
 
 
@@ -210,6 +211,8 @@ ALLOWED_TEXTS = [
     "We scored in the tenth minute.", "The fifteenth attack worked.", "The twentieth pass was lost.", "В десятой минуте мы прессовали.",
     "Двадцатая атака удалась.", "Шестой удар был точным.", "Восьмая минута была тихой.", "Оныншы минутта соқтық.",
     "Он бесінші минутта соқтық.", "Четверть ударов была точной.", "Ширегі ғана дәл болды.",
+    "Первая четверть ударов пришлась на углы.", "Последнюю четверть своих ударов они сделали с углов.", "Во второй половине атак мы спешили.",
+    "The last quarter of our shots went wide.", "The second half of the passes failed.",
 ])
 def test_ordinals_that_somebody_must_have_counted_are_numbers(template):
     with pytest.raises(VerifyError) as e:
@@ -217,14 +220,18 @@ def test_ordinals_that_somebody_must_have_counted_are_numbers(template):
     assert e.value.code == "bare_number", template
 
 
-@pytest.mark.parametrize("template, refused", [
-    ("Team a had {{r:$.data.n}} shots.", False), ("Team b had {{r:$.data.n}} shots.", True), ("side b: {{r:$.data.n}}.", True),
-    ("Команда b: {{r:$.data.n}}.", True), ("TEAM B: {{r:$.data.n}}.", True),
-    ("It gave the team a lift, {{r:$.data.n}} in all.", False), ("The team a coach dreams of: {{r:$.data.n}}.", False), ("Команда в атаке: {{r:$.data.n}}.", False),
+@pytest.mark.parametrize("template, named", [
+    ("Team a had {{r:$.data.n}} shots.", "A"), ("Team b had {{r:$.data.n}} shots.", "B"), ("side b: {{r:$.data.n}}.", "B"),
+    ("Команда b: {{r:$.data.n}}.", "B"), ("Команда a: {{r:$.data.n}}.", "A"), ("TEAM B: {{r:$.data.n}}.", "B"),
+    ("Shots by team a: {{r:$.data.n}}.", "A"), ("In all, side a: {{r:$.data.n}}.", "A"),
+    ("It gave the team a lift, {{r:$.data.n}} in all.", None), ("The team a coach dreams of: {{r:$.data.n}}.", None),
+    ("The attack came down that side a few times, {{r:$.data.n}} in all.", None), ("Down the left side a lot: {{r:$.data.n}}.", None),
+    ("Команда в атаке: {{r:$.data.n}}.", None),
 ])
-def test_a_team_in_small_letters_is_a_team_and_an_article_is_not(template, refused):
-    results = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}}}
-    if not refused:
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_a_team_in_small_letters_is_a_team_and_an_article_is_not(template, named, side):
+    results = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": side}}, "data": {"n": 40}}}
+    if named in (None, side):
         assert "40" in render(template, results, from_model=True)
         return
     with pytest.raises(VerifyError) as e:

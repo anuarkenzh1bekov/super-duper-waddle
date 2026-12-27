@@ -53,18 +53,28 @@ OURS = _words(r"our|ours|we|us|наш\w*|мы|нас|нам|нами|біз\w*")
 OPPONENT = _words(r"opponents?|opposition|rivals?|other team|they|their|theirs",
                   r"соперник\w*|противник\w*|они|у\s+них|их\s+(?!был|всего|стал|оказал)[^\W\d_]{3,}",
                   r"қарсылас\w*|олар\w*")
-# Small Latin letters count too, but not the article in "gave the team a lift". Small Cyrillic ones do not: "команда в атаке",
-# "команда а" are a preposition and a conjunction.
-NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b|(?<!\b[Tt]he )(?<!\b[Oo]ur )(?<![Tt]heir )\b(?i:team|side|команд\w*)\s+([ab])\b")
+# Small Latin letters count too, but not the article in "gave the team a lift", "down that side a few times": a small "a" is a
+# name only where no article or adjective can stand before the word. Small Cyrillic letters are never names: "команда в атаке".
+NAMED = re.compile(
+    r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b|\b(?i:team|side|команд\w*)\s+(b)\b|\b(?i:команд\w*)\s+(a)\b"
+    r"|(?:^|[^\w\s])\s*(?i:team|side)\s+(a)\b"
+    r"|\b(?i:and|but|for|by|of|from|to|with|against|than|while|when)\s+(?i:team)\s+(a)\b")
+
+_LATIN = str.maketrans("АВ", "AB")
 
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
-# looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not.
+# looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not. Neither does "the last
+# quarter of our shots": there the same words are a quantity.
+_NOT_A_SHARE = r"(?!\s+of\s+(?!(?:(?:the|this|that|a|each|every)\s+)?(?:match|game|season|play|pitch|field|court|period|set)\b))"
+_NOT_A_SHARE_RU = (r"\b(?!\s+(?:(?:наших|своих|их|его|всех|этих|точных|опасных)\s+)*(?:ударов|передач|пасов|атак|мячей|голов|потерь"
+                   r"|владений|фолов|угловых|очков|подач|эпизодов|моментов|бросков|розыгрышей|блоков)\b)")
 FOOTBALL_PHRASES = re.compile(
-    r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b(?![\s-]+quarter)|\bhalf[\s-]time\b"
-    r"|\bthe\s+third\s+(?!of\b)[a-z]+|\b(?:first|second|third|fourth|last|final)[\s-]+quarter\b"  # the ordinal
-    r"|\b(?:(?:перв|втор|четв[её]рт|последн|финальн)\w+|треть(?:я|ю|ей))\s+четверт(?:ь|и|ью)\b"
+    r"\b(?:own|first|second|opponent'?s|their|our|final|last|attacking|defensive|middle)\s+(?:half|third)\b(?![\s-]+quarter)"
+    + _NOT_A_SHARE + r"|\bhalf[\s-]time\b"
+    r"|\bthe\s+third\s+(?!of\b)[a-z]+|\b(?:first|second|third|fourth|last|final)[\s-]+quarter\b" + _NOT_A_SHARE +
+    r"|\b(?:(?:перв|втор|четв[её]рт|последн|финальн)\w+|треть(?:я|ю|ей))\s+четверт(?:ь|и|ью)" + _NOT_A_SHARE_RU +
     r"|\b(?:в|на)?\s*(?:своей|чужой|первой|второй|финальной|последней|атакующей|защитной|средней)"
-    r"\s+(?:половин\w*|трети?\w*)(?:\s+пол[яеі]\w*)?"
+    r"\s+(?:половин\w*|трети?\w*)" + _NOT_A_SHARE_RU + r"(?:\s+пол[яеі]\w*)?"
     r"|\bво\s+(?:первом|втором)\s+тайме\b|\bв\s+(?:первом|втором)\s+тайме\b"
     r"|\bекінші\s+таймда\b|\bбірінші\s+таймда\b|\bөз\s+жартысында\b|\bқарсылас\s+жартысында\b",
     re.IGNORECASE,
@@ -204,7 +214,7 @@ def _check_teams(template: str, results: Mapping[str, Mapping[str, Any]], our_si
         n = sentence.count("\x00")
         subjects = {_side_of(results[rid], path) for rid, path in refs[i:i + n]} - {None}
         i += n
-        named = {{"А": "A", "В": "B"}.get(x or y, (x or y).upper()) for x, y in NAMED.findall(sentence)}
+        named = {m[m.lastindex or 0].upper().translate(_LATIN) for m in NAMED.finditer(sentence)}
         if our_side and OURS.search(sentence):
             named.add(our_side)
         if our_side and OPPONENT.search(sentence):
