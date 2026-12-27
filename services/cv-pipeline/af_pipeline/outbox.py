@@ -1,5 +1,9 @@
 """Background cleanup of files for deleted matches (``core.deletion_outbox``).
 
+An item is taken for a limited time (a lease) and its files are removed outside of any transaction: slow storage must not
+hold a database connection and a row lock. If the process dies, the item is free again when the lease is over. Removing
+files twice is harmless, but only the holder of the lease writes the result.
+
 A failed item is tried again after a growing pause (10 s ... 1 h), so a storage outage does not use up the attempts.
 A finished item is looked at once more after the longest possible stage: a worker that had not noticed the deletion
 may have written files in the meantime.
@@ -8,46 +12,76 @@ may have written files in the meantime.
 from __future__ import annotations
 
 import logging
+import uuid
+from typing import Any
 
 from af_common.db import Database
+from af_common.settings import get_settings
 from af_pipeline.store import ArtifactStore
 
 log = logging.getLogger("af.outbox")
 MAX_ATTEMPTS = 30
-SECOND_LOOK_SECONDS = 3 * 3600
+LEASE_SECONDS = 900
+
+
+def second_look_seconds() -> int:
+    """A worker that had not noticed the deletion can write files until its stage is over: at most the longest
+    stage limit, plus an hour of margin."""
+    return int(get_settings().longest_stage_timeout) + 3600
+
+
+def _claim(db: Database, lease: uuid.UUID) -> dict[str, Any] | None:
+    with db.tx() as conn:
+        return conn.execute(
+            "update core.deletion_outbox set lease_id=%s, leased_until=now() + make_interval(secs => %s) where id = ("
+            " select id from core.deletion_outbox"
+            "  where ((status='pending' and coalesce(recheck_at <= now(), true))"
+            "      or (status='done' and recheck_at <= now()))"
+            "    and coalesce(leased_until <= now(), true)"
+            "  order by id limit 1 for update skip locked)"
+            " returning id, match_id, s3_prefixes, attempts, status", [lease, LEASE_SECONDS]).fetchone()
+
+
+def _finish(db: Database, item: dict[str, Any], lease: uuid.UUID, *, status: str, attempts: int, error: str | None,
+            next_look_seconds: int | None) -> bool:
+    """False if the lease was over and somebody else has taken the item: the result is theirs to write."""
+    with db.tx() as conn:
+        return conn.execute(
+            "update core.deletion_outbox set status=%(status)s, attempts=%(attempts)s, last_error=%(error)s,"
+            " done_at = case when %(error)s::text is null then now() else done_at end,"
+            " recheck_at = now() + make_interval(secs => %(pause)s), lease_id=null, leased_until=null"
+            " where id=%(id)s and lease_id=%(lease)s returning id",
+            {"status": status, "attempts": attempts, "error": error, "pause": next_look_seconds, "id": item["id"],
+             "lease": lease}).fetchone() is not None
 
 
 def process_outbox(db: Database, stores: list[ArtifactStore], limit: int = 20) -> int:
     done = 0
     for _ in range(limit):
-        with db.tx() as conn:
-            it = conn.execute(
-                "select id, match_id, s3_prefixes, attempts, status from core.deletion_outbox"
-                " where (status='pending' and coalesce(recheck_at <= now(), true))"
-                "    or (status='done' and recheck_at <= now())"
-                " order by id limit 1 for update skip locked").fetchone()
-            if it is None:
-                break
-            fields = {"outbox_id": it["id"], "match_id": str(it["match_id"])}
-            try:
-                n = sum(st.delete_prefix(prefix) for prefix in it["s3_prefixes"] for st in stores)
-            except Exception as e:  # noqa: BLE001 - any storage error: the item stays and is tried again
-                attempts = it["attempts"] + 1
-                final = attempts >= MAX_ATTEMPTS
-                pause = min(10 * 2 ** min(attempts - 1, 9), 3600)
-                conn.execute("update core.deletion_outbox set attempts=%s, last_error=%s, status=%s,"
-                             " recheck_at=now() + make_interval(secs => %s) where id=%s",
-                             [attempts, f"{type(e).__name__}: {e}"[:300], "failed" if final else it["status"], pause, it["id"]])
-                log.log(logging.ERROR if final else logging.WARNING,
-                        "files of a deleted match were NOT removed; %s",
-                        "no attempts left, remove them by hand (see core.deletion_outbox)" if final
-                        else f"next attempt in {pause} s", exc_info=True, extra={**fields, "attempts": attempts})
-                continue
-            second = it["status"] == "done"
-            conn.execute("update core.deletion_outbox set status='done', done_at=now(), attempts=attempts+1,"
-                         " last_error=null, recheck_at = case when %s then null"
-                         " else now() + make_interval(secs => %s) end where id=%s", [second, SECOND_LOOK_SECONDS, it["id"]])
-            if n or not second:
-                log.info("files of a deleted match removed", extra={**fields, "n_files": n, "second_look": second})
-            done += 1
+        lease = uuid.uuid4()
+        it = _claim(db, lease)
+        if it is None:
+            break
+        fields = {"outbox_id": it["id"], "match_id": str(it["match_id"])}
+        attempts = it["attempts"] + 1
+        try:
+            n = sum(st.delete_prefix(prefix) for prefix in it["s3_prefixes"] for st in stores)
+        except Exception as e:  # noqa: BLE001 - any storage error: the item stays and is tried again
+            final = attempts >= MAX_ATTEMPTS
+            pause = min(10 * 2 ** min(attempts - 1, 9), 3600)
+            _finish(db, it, lease, status="failed" if final else it["status"], attempts=attempts,
+                    error=f"{type(e).__name__}: {e}"[:300], next_look_seconds=pause)
+            log.log(logging.ERROR if final else logging.WARNING,
+                    "files of a deleted match were NOT removed; %s",
+                    "no attempts left, remove them by hand (see core.deletion_outbox)" if final
+                    else f"next attempt in {pause} s", exc_info=True, extra={**fields, "attempts": attempts})
+            continue
+        second = it["status"] == "done"
+        if not _finish(db, it, lease, status="done", attempts=attempts, error=None,
+                       next_look_seconds=None if second else second_look_seconds()):
+            log.warning("removing files took longer than the lease, somebody else finishes this item", extra=fields)
+            continue
+        if n or not second:
+            log.info("files of a deleted match removed", extra={**fields, "n_files": n, "second_look": second})
+        done += 1
     return done

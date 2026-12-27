@@ -2,8 +2,7 @@
 
 All stages are deterministic (seed from the run config), read the artifacts of earlier stages and
 write real rows into ``perception.*``, so everything else (views, API, agent) can be
-developed and tested before the models exist. Artifacts are JSON for now (real stages
-will use Parquet for dense tables; the "file name -> content" contract will not change).
+developed and tested before the models exist. Artifacts are JSON.
 """
 
 from __future__ import annotations
@@ -14,9 +13,9 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-import psycopg
 from psycopg.types.json import Jsonb
 
+from af_common.db import Conn, one
 from af_common.hashing import canonical_json, sha256_bytes
 from af_contracts import Gate
 from af_pipeline.stages.base import DbOps, StageContext, StageImpl, StageResult
@@ -43,12 +42,21 @@ def _players_per_team(ctx: StageContext) -> int:
     return int(ctx.cfg("mock.players_per_team") or len(_sport_roles(ctx.sport)))
 
 
+class MockStage(StageImpl):
+    """Placeholder stage: its result is made up, so the run is marked synthetic. Its version is the one of the mocks;
+    a real stage must set its own, otherwise its results would be taken for the mocks in the cache."""
+
+    version = "mock-1"
+    synthetic = True
+
+
+
 # ----------------------------------------------------------------------------- probe
-class Probe(StageImpl):
+class Probe(MockStage):
     name = "probe"
     config_keys = ("mock.duration_ms",)
 
-    def external_inputs(self, conn: psycopg.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
+    def external_inputs(self, conn: Conn, run: Mapping[str, Any]) -> dict[str, Any]:
         return {"source": (run.get("config") or {}).get("source")}
 
     def execute(self, ctx: StageContext) -> StageResult:
@@ -66,7 +74,7 @@ class Probe(StageImpl):
 
 
 # ----------------------------------------------------------------------------- proxy
-class Proxy(StageImpl):
+class Proxy(MockStage):
     name = "proxy"
     config_keys = ("analysis_fps",)
 
@@ -81,12 +89,12 @@ class Proxy(StageImpl):
 
 
 # ----------------------------------------------------------------------------- calibrate
-class Calibrate(StageImpl):
+class Calibrate(MockStage):
     name = "calibrate"
     config_keys = ("mock.calibration", "mock.seed")
     db_outputs = True
 
-    def external_inputs(self, conn: psycopg.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
+    def external_inputs(self, conn: Conn, run: Mapping[str, Any]) -> dict[str, Any]:
         row = conn.execute(
             "select id, points from core.manual_calibration where match_id = %s order by id desc limit 1",
             [run["match_id"]],
@@ -127,7 +135,7 @@ class Calibrate(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         segs = json.loads(files["calibration.json"])["segments"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             for s in segs:
                 conn.execute(
                     "insert into perception.calibration_segment (run_id, seg_no, t_start_ms, t_end_ms,"
@@ -140,7 +148,7 @@ class Calibrate(StageImpl):
 
 
 # ----------------------------------------------------------------------------- detect
-class Detect(StageImpl):
+class Detect(MockStage):
     """Splits into chunks of ``chunk_ms``: each chunk is a checkpoint and a row in ``stage_chunk``."""
 
     name = "detect"
@@ -173,10 +181,10 @@ class Detect(StageImpl):
         chunks = [(name, sha256_bytes(data), json.loads(data)) for name, data in sorted(files.items())
                   if name.startswith("chunk_")]
 
-        def ops(conn: psycopg.Connection) -> None:
-            sr = conn.execute(
+        def ops(conn: Conn) -> None:
+            sr = one(conn.execute(
                 "select id from perception.stage_run where run_id=%s and stage='detect'", [run["id"]]
-            ).fetchone()["id"]
+            ))["id"]
             for name, digest, c in chunks:
                 conn.execute(
                     "insert into perception.stage_chunk (stage_run_id, chunk_no, t_start_ms, t_end_ms,"
@@ -188,9 +196,9 @@ class Detect(StageImpl):
 
 
 # ----------------------------------------------------------------------------- track
-class Track(StageImpl):
+class Track(MockStage):
     name = "track"
-    config_keys = ("mock.seed", "mock.players_per_team")
+    config_keys = ("mock.seed", "mock.players_per_team", "analysis_fps")
 
     def execute(self, ctx: StageContext) -> StageResult:
         self.maybe_fail(ctx)
@@ -216,7 +224,7 @@ class Track(StageImpl):
 
 
 # ----------------------------------------------------------------------------- teams
-class Teams(StageImpl):
+class Teams(MockStage):
     name = "teams"
     config_keys = ("mock.seed", "mock.players_per_team")
     db_outputs = True
@@ -250,7 +258,7 @@ class Teams(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         rows = json.loads(files["teams.json"])["tracks"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             for t in rows:
                 conn.execute(
                     "insert into perception.track (run_id, track_id, role, team_side, position_role,"
@@ -264,9 +272,10 @@ class Teams(StageImpl):
 
 
 # ----------------------------------------------------------------------------- game_state
-class GameState(StageImpl):
+class GameState(MockStage):
     name = "game_state"
     config_keys = ("mock.seed",)
+    uses_plugin = True
     db_outputs = True
 
     def execute(self, ctx: StageContext) -> StageResult:
@@ -320,7 +329,7 @@ class GameState(StageImpl):
         rows = json.loads(files["team_state.json"])["rows"]
         phases = json.loads(files["phases.json"])["phases"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             rid = run["id"]
             with conn.cursor() as cur:
                 cur.executemany(
@@ -347,9 +356,10 @@ class GameState(StageImpl):
 _OUTCOME_TYPES = {"pass", "shot", "serve", "receive", "attack", "block", "set_piece", "set"}
 
 
-class Events(StageImpl):
+class Events(MockStage):
     name = "events"
     config_keys = ("mock.seed",)
+    uses_plugin = True
     db_outputs = True
 
     def execute(self, ctx: StageContext) -> StageResult:
@@ -403,9 +413,9 @@ class Events(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         events = json.loads(files["events.json"])["events"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             for e in events:
-                eid = conn.execute(
+                eid = one(conn.execute(
                     "insert into perception.event (run_id, match_id, sport, type_code, period_no,"
                     " sequence_no, t_ms, t_end_ms, team_side, x_cm, y_cm, outcome, confidence,"
                     " conf_components, source, attrs) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'rule',%s)"
@@ -413,7 +423,7 @@ class Events(StageImpl):
                     [run["id"], match["id"], match["sport"], e["type_code"], e["period_no"],
                      e["sequence_no"], e["t_ms"], e["t_end_ms"], e["team_side"], e["x_cm"], e["y_cm"],
                      e["outcome"], e["confidence"], Jsonb(e["conf_components"]), Jsonb(e["attrs"])],
-                ).fetchone()["id"]
+                ))["id"]
                 for p in e["participants"]:
                     conn.execute(
                         "insert into perception.event_participant (event_id, role, run_id, track_id)"
@@ -423,9 +433,10 @@ class Events(StageImpl):
 
 
 # ----------------------------------------------------------------------------- metrics
-class Metrics(StageImpl):
+class Metrics(MockStage):
     name = "metrics"
     config_keys = ("mock.seed",)
+    uses_plugin = True
     db_outputs = True
 
     def execute(self, ctx: StageContext) -> StageResult:
@@ -460,15 +471,15 @@ class Metrics(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         metrics = json.loads(files["metrics.json"])["metrics"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             seq_to_id = {r["sequence_no"]: r["id"] for r in conn.execute(
                 "select id, sequence_no from perception.event where run_id = %s", [run["id"]])}
             for m in metrics:
-                mid = conn.execute(
+                mid = one(conn.execute(
                     "insert into perception.metric (run_id, match_id, name, scope, team_side, track_id,"
                     " value, unit, n_samples) values (%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id",
                     [run["id"], match["id"], m["name"], m["scope"], m.get("team_side"), m.get("track_id"),
-                     m["value"], m["unit"], m["n_samples"]]).fetchone()["id"]
+                     m["value"], m["unit"], m["n_samples"]]))["id"]
                 for s in m["evidence_seq"]:
                     if s in seq_to_id:
                         conn.execute("insert into perception.metric_evidence (metric_id, event_id)"
@@ -478,7 +489,7 @@ class Metrics(StageImpl):
 
 
 # ----------------------------------------------------------------------------- clips
-class Clips(StageImpl):
+class Clips(MockStage):
     name = "clips"
     config_keys = ("mock.seed",)
     db_outputs = True
@@ -503,16 +514,16 @@ class Clips(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         clips = json.loads(files["clips.json"])["clips"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             seq_to_id = {r["sequence_no"]: r["id"] for r in conn.execute(
                 "select id, sequence_no from perception.event where run_id = %s", [run["id"]])}
             for c in clips:
                 eid = seq_to_id.get(c["event_seq"])
-                cid = conn.execute(
+                cid = one(conn.execute(
                     "insert into perception.clip (run_id, match_id, kind, t_start_ms, t_end_ms,"
                     " reason_code, priority, event_id) values (%s,%s,%s,%s,%s,%s,%s,%s) returning id",
                     [run["id"], match["id"], c["kind"], c["t_start_ms"], c["t_end_ms"], c["reason_code"],
-                     c["priority"], eid]).fetchone()["id"]
+                     c["priority"], eid]))["id"]
                 if eid:
                     conn.execute("insert into perception.clip_event (clip_id, event_id) values (%s,%s)",
                                  [cid, eid])
@@ -521,7 +532,7 @@ class Clips(StageImpl):
 
 
 # ----------------------------------------------------------------------------- viewer_chunks
-class ViewerChunks(StageImpl):
+class ViewerChunks(MockStage):
     """2D schema: 30 s chunks at 10 Hz (a real stage writes them as a stream)."""
 
     name = "viewer_chunks"
@@ -554,7 +565,7 @@ class ViewerChunks(StageImpl):
 
 
 # ----------------------------------------------------------------------------- finalize
-class Finalize(StageImpl):
+class Finalize(MockStage):
     name = "finalize"
     config_keys = ()
     db_outputs = True
@@ -570,7 +581,7 @@ class Finalize(StageImpl):
     def build_db_ops(self, run, match, files) -> DbOps | None:
         arts = json.loads(files["summary.json"])["artifacts"]
 
-        def ops(conn: psycopg.Connection) -> None:
+        def ops(conn: Conn) -> None:
             conn.execute("update perception.run set artifacts = %s where id = %s", [Jsonb(arts), run["id"]])
 
         return ops

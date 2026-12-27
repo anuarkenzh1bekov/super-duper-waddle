@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from af_common.db import Database, set_scope
+from af_common.db import Database, one, set_scope
 from af_common.jsonlog import log_context
 from af_sports import event_metrics, get_sport
 
@@ -44,21 +44,21 @@ def _refresh_one(db: Database, run_id) -> bool:
         conn.execute("update perception.metric set stale=true where run_id=%s and name = any(%s) and scope='team'"
                      " and period_no is null and t_start_ms is null", [run_id, names])
         for m in event_metrics(sport, events):
-            mid = conn.execute(
+            row_id = conn.execute(
                 "update perception.metric set value=%s, n_samples=%s, stale=false, computed_at=now()"
                 " where run_id=%s and name=%s and scope='team' and team_side=%s and period_no is null"
                 " and t_start_ms is null returning id",
                 [m["value"], m["n_samples"], run_id, m["name"], m["team_side"]]).fetchone()
-            if mid is None:
-                mid = conn.execute(
+            if row_id is None:
+                row_id = one(conn.execute(
                     "insert into perception.metric (run_id, match_id, name, scope, team_side, value, unit, n_samples)"
                     " values (%s,%s,%s,'team',%s,%s,%s,%s) returning id",
                     [run_id, row["match_id"], m["name"], m["team_side"], m["value"], m["unit"],
-                     m["n_samples"]]).fetchone()
-            conn.execute("delete from perception.metric_evidence where metric_id=%s", [mid["id"]])
+                     m["n_samples"]]))
+            conn.execute("delete from perception.metric_evidence where metric_id=%s", [row_id["id"]])
             refs = [e["event_id"] for e in m["events"] if e["event_id"] is not None][:MAX_EVIDENCE]
             conn.execute("insert into perception.metric_evidence (metric_id, event_id) select %s, unnest(%s::bigint[])",
-                         [mid["id"], refs])
+                         [row_id["id"], refs])
         conn.execute("update perception.metrics_refresh set done_version=%s, done_at=now() where run_id=%s",
                      [row["version"], run_id])
     log.info("metrics recalculated after a correction", extra={"n_events": len(events)})

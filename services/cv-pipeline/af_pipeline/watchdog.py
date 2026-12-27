@@ -4,10 +4,9 @@
   limit: the worker is alive but the stage hangs. Both go back to ``pending`` and count as a failure (otherwise a stage
   that kills its worker would restart forever); once attempts run out the stage becomes ``failed``. The old attempt is
   fenced (its ``attempt`` grows on the next claim).
-* ``queued`` for too long. Age alone proves nothing: with one GPU worker a stage may wait for hours. The message is
-  considered lost when a stage queued LATER in the same queue has already been taken, or when nobody works on that
-  queue at all. In the second case the pause doubles every time, so messages do not pile up while no worker is alive.
-  A duplicate message is harmless because a stage can only be claimed from ``queued``.
+* ``queued`` for too long. Age alone proves nothing: with one GPU worker a stage may wait for hours, so the message is
+  sent again after a pause that doubles with every resend, also while the queue is busy. The pause keeps messages from
+  piling up while no worker is alive. A duplicate message is harmless because a stage can only be claimed from ``queued``.
 """
 
 from __future__ import annotations
@@ -24,20 +23,21 @@ log = logging.getLogger("af.watchdog")
 HANG_GRACE_SECONDS = 120.0  # the worker stops an overdue stage itself; the watchdog is the last resort
 
 _DEAD = ("s.status='running' and (s.heartbeat_at < now() - make_interval(secs => %(hb)s)"
-         " or s.attempt_started_at < now() - make_interval(secs => %(hang)s))")
-_LOST = """s.status='queued'
-  and s.queued_at < now() - make_interval(secs => %(queued)s * power(2, least(s.requeues, 6)))
-  and (exists (select 1 from perception.stage_run o where o.queue = s.queue and o.id <> s.id
-                and o.queued_at > s.queued_at and o.attempt_started_at > s.queued_at)
-       or not exists (select 1 from perception.stage_run o where o.queue = s.queue and o.status = 'running'))"""
+         " or s.attempt_started_at < now() - make_interval(secs => coalesce(s.time_limit_s::float8, %(longest)s)"
+         " + %(grace)s))")
+# A queued stage gets its message again after a pause that doubles with every resend. The pause is what keeps this
+# from flooding the queue: a long GPU stage in front of it makes it wait for hours, and that is fine.
+_LOST = "s.status='queued' and s.queued_at < now() - make_interval(secs => %(queued)s * power(2, least(s.requeues, 6)))"
 _ACTIVE = " and exists (select 1 from perception.run r where r.id = s.run_id" \
           " and r.status in ('pending','running','waiting_for_input'))"
 
 
 def sweep(db: Database, settings: Settings) -> dict[str, int]:
     out = {"requeued_running": 0, "failed": 0, "requeued_queued": 0}
+    # the limit of each attempt is in its row (time_limit_s); the longest one is only for rows claimed before it existed
     args = {"hb": settings.heartbeat_timeout_seconds, "queued": settings.queued_timeout_seconds,
-            "hang": settings.stage_timeout_seconds + HANG_GRACE_SECONDS + settings.heartbeat_timeout_seconds,
+            "longest": settings.longest_stage_timeout,
+            "grace": HANG_GRACE_SECONDS + settings.heartbeat_timeout_seconds,
             "max": settings.stage_max_attempts, "base": settings.stage_retry_base_seconds}
     # lost messages first: a stage returned from a dead worker below says nothing about the queue
     for sr in _candidates(db, _LOST, args):
@@ -90,6 +90,6 @@ def _return_queued(db: Database, sr: dict, args: dict) -> int:
         if r is None:
             return 0
         emit(conn, sr["run_id"], "stage.requeued", sr["stage"], {"reason": "queue_timeout"})
-        log.warning("no worker took the stage from the queue; sending the message again (is a worker for this queue"
+        log.warning("the stage waited too long in its queue; its message is sent again (is a worker for this queue"
                     " running?)", extra={"queue": r["queue"], "times": r["requeues"]})
         return 1

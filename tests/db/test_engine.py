@@ -1,5 +1,7 @@
 """Pipeline engine on a real DB and mock stages (no Celery, no S3)."""
 
+import dataclasses
+
 import psycopg
 import pytest
 
@@ -8,6 +10,8 @@ from af_contracts import STAGES
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import Fenced, StageResult
 from af_pipeline.watchdog import sweep
+from af_sports import get_sport
+from af_sports import registry as sports
 from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
 
 pytestmark = pytest.mark.db
@@ -191,6 +195,23 @@ def test_killed_worker_is_requeued_and_zombie_cannot_commit(pg, eng):
         eng.runner._finish(sr, 1, eng.runner.impls["probe"], ctx, StageResult(files={"probe.json": b"{}"}))
     assert q1(eng, "select count(*) n from perception.run_event where run_id=%s and kind='stage.finished'"
                    " and stage='probe'", [rid])["n"] == 1  # no double success
+
+
+def test_a_new_plugin_version_repeats_only_the_stages_that_use_the_plugin(pg, eng, monkeypatch):
+    football, volleyball = seed_match(pg), seed_match(pg, sport="volleyball")
+    for mid in (football, volleyball):
+        assert drive(eng, new_run(eng, mid)) == "succeeded"
+    monkeypatch.setitem(sports._SPORTS, "football", dataclasses.replace(get_sport("football"), version="next"))
+
+    def computed(mid):
+        rid = new_run(eng, mid)
+        assert drive(eng, rid) == "succeeded"
+        with eng.db.tx() as conn:
+            return {r["stage"] for r in conn.execute(
+                "select stage from perception.stage_run where run_id=%s and reused_from is null", [rid])}
+
+    assert computed(football) == {"game_state", "events", "metrics"}  # the same output, so later stages stay cached
+    assert computed(volleyball) == set()  # another sport did not change
 
 
 def test_lost_queue_message_is_recovered(pg, eng):

@@ -1,7 +1,7 @@
 """Validates an uploaded video in the worker (status ``validating`` → ``ready`` / ``rejected``).
 
 The uploaded file is untrusted: ffprobe runs without a shell, with an allowlist of protocols
-(only https/http to a presigned URL) and a timeout. After a successful check, a match with no runs
+(only https/http to a presigned URL), an allowlist of file formats and a timeout. After a successful check, a match with no runs
 gets its first run created automatically.
 
 Only the file itself can cause a rejection. When the storage or ffprobe is not available the file stays in
@@ -21,20 +21,27 @@ import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
 from psycopg.types.json import Jsonb
 
-from af_common.db import Database
+from af_common.db import Conn, Database, one
 from af_common.jsonlog import log_context
 from af_common.runs import create_run, gate_error_code
 from af_common.s3 import S3Client
 from af_common.settings import Settings
 from af_contracts import RejectCode, WarningCode
+from af_pipeline.process import minimal_env
 from af_sports import plugin_version
 
 log = logging.getLogger("af.validate")
 
 
 MAX_TIMEOUTS = 3
+# Real containers only. Playlists (hls, dash, concat) are text files with addresses that ffmpeg opens by itself: with them
+# an uploaded file could send requests to the internal network. Every other call of ffmpeg on an upload needs this too.
+SAFE_INPUT = ("-protocol_whitelist", "https,http,tcp,tls,crypto",
+              "-format_whitelist", "mov,matroska,mpegts,avi")
 _NETWORK = re.compile(r"HTTP error|Server returned|Connection (?:refused|reset|timed out)|Failed to resolve|"
                       r"Network is unreachable|Input/output error", re.IGNORECASE)
+
+_TAG_TIME = re.compile(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)")
 
 
 class ProbeUnavailable(Exception):
@@ -61,6 +68,16 @@ class MockProber:
         return dict(self.result)
 
 
+def video_length_ms(video: dict[str, Any], container: dict[str, Any]) -> int:
+    """The length of the picture. The container is as long as its longest stream, and the sound may go on after the picture:
+    then the timeline of the match would have a part without video. Matroska keeps the length of a stream in a tag."""
+    if video.get("duration"):
+        return int(float(video["duration"]) * 1000)
+    if m := _TAG_TIME.fullmatch(str((video.get("tags") or {}).get("DURATION", ""))):
+        return int((int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) * 1000)
+    return int(float(container.get("duration", 0)) * 1000)
+
+
 class FfprobeProber:
     def __init__(self, s3: S3Client, timeout: int = 60) -> None:
         self.s3, self.timeout = s3, timeout
@@ -74,9 +91,9 @@ class FfprobeProber:
         url = self.s3.presign_get(asset["s3_key"], ttl=600)
         try:
             r = subprocess.run(  # noqa: S603 - arguments passed as a list, no shell
-                ["ffprobe", "-v", "error", "-protocol_whitelist", "https,http,tcp,tls,crypto",
-                 "-print_format", "json", "-show_streams", "-show_format", url],
-                capture_output=True, timeout=self.timeout, check=False, text=True, errors="replace")
+                ["ffprobe", "-v", "error", *SAFE_INPUT, "-print_format", "json", "-show_streams", "-show_format", url],
+                capture_output=True, timeout=self.timeout, check=False, text=True, errors="replace",
+                env=minimal_env())  # the worker's own environment holds passwords and keys: ffprobe gets none of them
         except OSError as e:
             raise ProbeUnavailable("ffprobe did not start; is ffmpeg installed in this image?") from e
         if r.returncode != 0:
@@ -85,7 +102,9 @@ class FfprobeProber:
                 raise ProbeUnavailable(f"ffprobe could not download the file: {why}")
             raise ValueError(f"ffprobe cannot read the file (exit code {r.returncode}): {why}")
         data = json.loads(r.stdout)
-        video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+        # a cover picture is a video stream too, but not the match
+        video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"
+                      and not (s.get("disposition") or {}).get("attached_pic")), None)
         if video is None:
             return {"has_video": False}
 
@@ -95,12 +114,12 @@ class FfprobeProber:
             a, b = v.split("/")
             return float(a) / float(b) if float(b) else 0.0
 
-        avg, r = rate(video.get("avg_frame_rate")), rate(video.get("r_frame_rate"))
+        avg, base = rate(video.get("avg_frame_rate")), rate(video.get("r_frame_rate"))
         return {
             "has_video": True, "codec": video.get("codec_name"), "width": video.get("width"),
-            "height": video.get("height"), "fps": avg or r,
-            "duration_ms": int(float(data.get("format", {}).get("duration", 0)) * 1000),
-            "is_vfr": bool(avg and r and abs(avg - r) / r > 0.02),
+            "height": video.get("height"), "fps": avg or base,
+            "duration_ms": video_length_ms(video, data.get("format", {})),
+            "is_vfr": bool(avg and base and abs(avg - base) / base > 0.02),
         }
 
 
@@ -152,7 +171,7 @@ def _validate(db: Database, settings: Settings, prober: Prober, asset: dict[str,
         return "retry"
     except subprocess.TimeoutExpired:
         with db.tx() as conn:
-            n = conn.execute("select core.note_validation_attempt(%s) as n", [asset["id"]]).fetchone()["n"] or 0
+            n = one(conn.execute("select core.note_validation_attempt(%s) as n", [asset["id"]]))["n"] or 0
         if n < MAX_TIMEOUTS:
             log.warning("the check of the video did not finish in time (%d of %d), it will be repeated", n, MAX_TIMEOUTS,
                         exc_info=True)
@@ -164,16 +183,16 @@ def _validate(db: Database, settings: Settings, prober: Prober, asset: dict[str,
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
 
     with db.tx() as conn:
-        match_id = conn.execute(
+        match_id = one(conn.execute(
             "select core.finish_validation(%s, %s, %s, %s, %s) as m",
-            [asset["id"], ok, Jsonb(probe), str(reject) if reject else None, Jsonb(warnings)]).fetchone()["m"]
+            [asset["id"], ok, Jsonb(probe), str(reject) if reject else None, Jsonb(warnings)]))["m"]
         if ok and match_id is not None:
             _start_first_run(conn, settings, match_id)
     log.info("video checked: %s", "ready" if ok else f"rejected, {reject}", extra={"warnings": warnings})
     return "ready" if ok else "rejected"
 
 
-def _start_first_run(conn: psycopg.Connection, settings: Settings, match_id: Any) -> None:
+def _start_first_run(conn: Conn, settings: Settings, match_id: Any) -> None:
     if conn.execute("select 1 from perception.run where match_id=%s limit 1", [match_id]).fetchone():
         return
     try:

@@ -5,24 +5,23 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-import psycopg
 from psycopg.types.json import Jsonb
 
+from af_common.db import Conn
 
-def lock_run(conn: psycopg.Connection, run_id: uuid.UUID | str) -> str | None:
+
+def lock_run(conn: Conn, run_id: uuid.UUID | str) -> str | None:
     """Lock the run row and return its status (None = the run was deleted).
 
     Every transaction that changes stages of a run takes this lock FIRST. That gives one lock order (run, then
     stage_run), and event ids of a run are committed in the order they were given: a reader that remembers the last id
     it saw cannot miss an event that was committed later."""
     row = conn.execute("select status from perception.run where id=%s for no key update", [run_id]).fetchone()
-    if row is None:
-        return None
-    return row["status"] if isinstance(row, dict) else row[0]
+    return row["status"] if row else None
 
 
 def emit(
-    conn: psycopg.Connection,
+    conn: Conn,
     run_id: uuid.UUID | str,
     kind: str,
     stage: str | None = None,

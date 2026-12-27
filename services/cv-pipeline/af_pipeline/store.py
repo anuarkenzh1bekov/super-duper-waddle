@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Protocol
 
+from botocore.exceptions import ClientError
+
 from af_common.hashing import canonical_json, sha256_bytes, sha256_file, stable_hash
 from af_common.s3 import S3Client
 
@@ -118,6 +120,14 @@ class S3Store:
 
     def delete_prefix(self, prefix: str) -> int:
         return self.c.delete_prefix(prefix if prefix.endswith("/") else prefix + "/")
+
+
+def is_missing(e: BaseException) -> bool:
+    """The object is not in the storage. This is not an outage: the file is gone, so the stage is computed again or the
+    run fails with a reason. Retrying the read would only get the same answer."""
+    if isinstance(e, FileNotFoundError):
+        return True
+    return isinstance(e, ClientError) and e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound")
 
 
 def attempt_prefix(run_id: str, stage: str, attempt: int) -> str:

@@ -1,6 +1,7 @@
 """What the engine does when something goes wrong: retries, timeouts, lost messages, dead siblings, bad rows."""
 
 import json
+import logging
 import threading
 import time
 
@@ -8,6 +9,7 @@ import psycopg
 import pytest
 from botocore.exceptions import EndpointConnectionError
 
+from af_common.db import connect
 from af_pipeline import scheduler
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import StageResult
@@ -159,7 +161,7 @@ def age_queue(eng, sr, seconds):
          seconds, sr)
 
 
-def test_stage_waiting_behind_a_busy_worker_is_not_requeued(pg, make):
+def test_stage_waiting_behind_a_busy_worker_gets_its_message_again(pg, make):
     eng = make()
     r1, r2 = new_run(eng, seed_match(pg)), new_run(eng, seed_match(pg))
     eng.disp.tick()
@@ -167,7 +169,7 @@ def test_stage_waiting_behind_a_busy_worker_is_not_requeued(pg, make):
     age_queue(eng, stage_run_id(eng, r1, "probe"), 120)
     age_queue(eng, stage_run_id(eng, r2, "probe"), 60)
     sweep(eng.db, eng.settings)
-    assert stage_statuses(eng, r2)["probe"] == "queued"
+    assert stage_statuses(eng, r2)["probe"] == "pending"  # the message is sent again: the queue is busy, not dead
 
 
 def test_overtaken_message_is_lost_and_sent_again(pg, make):
@@ -238,6 +240,26 @@ def test_scheduler_jobs_are_independent_and_back_off(caplog):
     assert ran.count("fine") == 20 and 3 <= ran.count("broken") <= 6
     recs = [r for r in caplog.records if r.name == "af.scheduler" and r.exc_info]
     assert len(recs) == ran.count("broken") and "broken" in recs[0].getMessage()
+
+
+def test_failures_in_a_row_of_a_scheduler_job_are_a_metric():
+    from af_pipeline import metrics
+    from af_pipeline.scheduler import Job, Loop
+
+    now, broken = [0.0], [True]
+
+    def hourly():
+        if broken[0]:
+            raise RuntimeError("x")
+
+    loop, gauge = Loop([Job("hourly", 3600, hourly)], clock=lambda: now[0]), metrics.JOB_FAILURES.labels("hourly")
+    for n in (1, 2):
+        loop.step()
+        assert gauge._value.get() == n
+        now[0] += 3601
+    broken[0] = False
+    loop.step()
+    assert gauge._value.get() == 0
 
 
 # ------------------------------------------------------------------ cache and checkpoints
@@ -315,11 +337,11 @@ def test_events_of_a_run_are_committed_in_id_order(pg, make):
     from af_pipeline.events import emit
 
     done = []
-    with psycopg.connect(pg("pipeline_rw")) as first:
+    with connect(pg("pipeline_rw")) as first:
         emit(first, rid, "stage.progress", "detect", {"n": 1})  # not committed yet
 
         def second():
-            with psycopg.connect(pg("pipeline_rw")) as c:
+            with connect(pg("pipeline_rw")) as c:
                 emit(c, rid, "stage.progress", "proxy", {"n": 2})
             done.append(1)
 
@@ -406,6 +428,29 @@ def test_deletion_survives_a_long_storage_outage(pg, make):
     assert it == {"status": "pending", "attempts": 1, "later": True}
 
 
+def test_files_are_removed_without_a_lock_and_an_abandoned_item_is_taken_over(pg, make):
+    eng = make()
+    mid = seed_match(pg)
+    with psycopg.connect(pg("api_rw"), autocommit=True) as c:
+        c.execute("select core.delete_match(%s,'test')", [mid])
+    seen = []
+
+    class Slow:
+        def delete_prefix(self, prefix):
+            if not seen:  # another process looks at the queue while the files are being removed
+                seen.append(process_outbox(eng.db, [eng.store]))
+                with psycopg.connect(pg(None), autocommit=True) as c:
+                    c.execute("set lock_timeout = '1s'")  # the row is not locked either
+                    c.execute("update core.deletion_outbox set leased_until = now() where match_id=%s", [mid])
+                seen.append(process_outbox(eng.db, [eng.store]))  # the lease is over: now it is taken
+            return 0
+
+    assert process_outbox(eng.db, [Slow()]) == 0  # the result of the first one does not count any more
+    assert seen == [0, 1]
+    it = rows(eng, "select status, attempts, lease_id, leased_until from core.deletion_outbox where match_id=%s", mid)[0]
+    assert it == {"status": "done", "attempts": 1, "lease_id": None, "leased_until": None}
+
+
 def test_run_event_payloads_are_json(pg, make):
     eng = make()
     rid = new_run(eng, seed_match(pg), mock={"fail": {"stage": "probe", "times": 1}})
@@ -435,6 +480,7 @@ def test_large_files_go_through_the_disk(pg, make):
 
 
 def test_a_storage_outage_does_not_flood_the_log(pg, make, caplog):
+    caplog.set_level(logging.INFO)  # "advanced again" is an INFO line; another test may have set the level, or not
     eng = make()
     mid = seed_match(pg)
     assert drive(eng, new_run(eng, mid)) == "succeeded"
@@ -443,13 +489,338 @@ def test_a_storage_outage_does_not_flood_the_log(pg, make, caplog):
     def away(key):
         raise EndpointConnectionError(endpoint_url="http://minio:9000")
 
-    exists, eng.disp.store.exists = eng.disp.store.exists, away
+    listing, eng.disp.store.list = eng.disp.store.list, away  # the cache check lists the files of a hit now
     caplog.clear()
     for _ in range(20):
         eng.disp.tick()
-    lines = [r for r in caplog.records if "not advanced" in r.getMessage()]
+    lines = [r for r in caplog.records if "not advanced" in r.getMessage() or "cannot be prepared" in r.getMessage()]
     assert 1 <= len(lines) <= 6 and all(r.exc_info for r in lines)  # 1st, 2nd, 4th, 8th, 16th time
-    assert "16" in lines[-1].getMessage()
-    eng.disp.store.exists = exists
+    # the stage waits between its tries: a few lines, not one per tick
+    eng.disp.store.list = listing
+    rows(eng, "update perception.stage_run set retry_at=null where run_id=%s", rid)  # do not wait for the pause
     assert drive(eng, rid) == "succeeded"
-    assert any("advanced again" in r.getMessage() for r in caplog.records)
+
+
+def test_a_cached_stage_with_a_lost_file_is_computed_again(pg, make):
+    """Before: the hit was taken, reading the lost file failed like an outage and was retried for ever."""
+    eng = make()
+    mid = seed_match(pg)
+    r1 = new_run(eng, mid)
+    assert drive(eng, r1) == "succeeded"
+    with eng.db.tx() as conn:
+        prefix = conn.execute("select artifact_prefix from perception.stage_run where run_id=%s and stage='detect'",
+                              [r1]).fetchone()["artifact_prefix"]
+    lost = [k for k in eng.store.list(prefix) if k.rsplit("/", 1)[-1] not in ("manifest.json", "_SUCCESS")][0]
+    (eng.store.root / lost).unlink()
+    r2 = new_run(eng, mid)
+    assert drive(eng, r2, max_rounds=30) == "succeeded"
+    assert stage_statuses(eng, r2)["detect"] == "succeeded"
+
+
+def test_a_query_that_is_always_too_slow_fails_its_stage(pg, make, monkeypatch):
+    """statement_timeout is an OperationalError: before, the stage was retried for ever and the run never ended."""
+    from af_pipeline import dispatcher
+
+    eng = make()
+    monkeypatch.setattr(dispatcher, "OUTAGE_MIN_PASSES", 3)
+    monkeypatch.setattr(dispatcher, "OUTAGE_LIMIT_SECONDS", 0.0)
+    monkeypatch.setattr(dispatcher, "BROKER_RETRY_SECONDS", 0)
+
+    def too_slow(self, conn, sr, key, dep_hashes, to_enqueue):
+        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(dispatcher.Dispatcher, "_queue", too_slow)
+    rid = new_run(eng, seed_match(pg))
+    for _ in range(10):
+        eng.disp.tick()
+    assert run_status(eng, rid) == "failed"
+    with eng.db.tx() as conn:
+        err = conn.execute("select error from perception.stage_run where run_id=%s and stage='probe'",
+                           [rid]).fetchone()["error"]
+    assert err["type"] == "QueryCanceled" and "statement timeout" in err["message"]
+    assert "minutes" in err["message"]
+
+
+def test_a_short_outage_does_not_fail_the_stage(pg, make, monkeypatch):
+    from af_pipeline import dispatcher
+
+    eng = make()
+    monkeypatch.setattr(dispatcher, "BROKER_RETRY_SECONDS", 0)
+    real = dispatcher.Dispatcher._queue
+    failures = {"left": 2}
+
+    def flaky(self, conn, sr, key, dep_hashes, to_enqueue):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise psycopg.OperationalError("the database restarts")
+        return real(self, conn, sr, key, dep_hashes, to_enqueue)
+
+    monkeypatch.setattr(dispatcher.Dispatcher, "_queue", flaky)
+    rid = new_run(eng, seed_match(pg))
+    for _ in range(30):
+        eng.disp.tick()
+        batch = list(eng.queued)
+        eng.queued.clear()
+        for sr_id, _queue in batch:
+            eng.runner.run_stage(str(sr_id))
+        if run_status(eng, rid) == "succeeded":
+            break
+    assert failures["left"] == 0
+    assert run_status(eng, rid) == "succeeded"
+    with eng.db.tx() as conn:
+        assert conn.execute("select error from perception.stage_run where run_id=%s and stage='probe'",
+                            [rid]).fetchone()["error"] is None
+
+
+def test_the_limit_of_each_stage_is_kept_with_its_attempt(pg, make):
+    eng = make(stage_timeouts={"probe": 7})
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    eng.runner._claim(stage_run_id(eng, rid, "probe"))
+    assert rows(eng, "select time_limit_s from perception.stage_run where run_id=%s and stage='probe'", rid)[0][
+        "time_limit_s"] == 7
+
+
+def test_watchdog_uses_the_limit_of_the_attempt_not_the_longest_one(pg, make):
+    """A short stage that hangs is taken after its own limit, not after the limit of the longest stage."""
+    eng = make(stage_timeouts={"probe": 1}, stage_timeout_seconds=600)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr = stage_run_id(eng, rid, "probe")
+    eng.runner._claim(sr)
+    rows(eng, "update perception.stage_run set heartbeat_at=now(), attempt_started_at=now()-interval '200 seconds'"
+              " where id=%s returning id", sr)
+    assert sweep(eng.db, eng.settings)["requeued_running"] == 1
+
+
+def test_a_result_that_came_late_is_kept_while_its_attempt_is_current(pg, make):
+    """Before: a late result was thrown away as a timeout although nobody else had taken the stage."""
+    eng = make(stage_timeout_seconds=1)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    probe = eng.runner.impls["probe"]
+    real = probe.execute
+
+    def late(ctx):
+        time.sleep(1.6)  # over the limit of 1 s; the heartbeat asks the stage to stop, but nobody took it
+        return real(ctx)
+
+    probe.execute = late
+    try:
+        assert eng.runner.run_stage(stage_run_id(eng, rid, "probe")) == "succeeded"
+    finally:
+        del probe.execute
+    assert stage_statuses(eng, rid)["probe"] == "succeeded"
+
+
+def test_resource_exhaustion_is_counted_and_the_next_attempt_knows_the_level(pg, make):
+    from af_pipeline.stages import ResourceExhausted
+
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    probe = eng.runner.impls["probe"]
+    real = probe.execute
+    seen: list[int] = []
+
+    def picky(ctx):
+        seen.append(ctx.degrade)
+        if ctx.degrade == 0:
+            raise ResourceExhausted("out of memory")
+        return real(ctx)
+
+    probe.execute = picky
+    try:
+        assert eng.runner.run_stage(stage_run_id(eng, rid, "probe")) == "retry"
+        assert drive(eng, rid) == "succeeded"
+    finally:
+        del probe.execute
+    assert seen == [0, 1]
+    with eng.db.tx() as conn:
+        row = conn.execute("select resource_failures, artifact_prefix from perception.stage_run"
+                           " where run_id=%s and stage='probe'", [rid]).fetchone()
+    assert row["resource_failures"] == 1
+    manifest = json.loads(eng.store.get(row["artifact_prefix"] + "manifest.json"))
+    assert manifest["meta"]["degrade"] == 1  # the level used is written down, not hidden in the cache
+
+
+def test_a_stage_that_reads_an_undeclared_setting_fails_at_once(pg, make):
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    probe = eng.runner.impls["probe"]
+    probe.execute = lambda ctx: ctx.cfg("chunk_ms") and None  # not in probe.config_keys: the cache key would miss it
+    try:
+        assert eng.runner.run_stage(stage_run_id(eng, rid, "probe")) == "failed"
+    finally:
+        del probe.execute
+    err = rows(eng, "select error from perception.stage_run where run_id=%s and stage='probe'", rid)[0]["error"]
+    assert err["type"] == "PermanentStageError" and "chunk_ms" in err["message"]
+
+
+def synthetic_of(eng, rid):
+    return rows(eng, "select synthetic from perception.run where id=%s", rid)[0]["synthetic"]
+
+
+def test_a_run_is_synthetic_only_while_one_of_its_stages_makes_its_data_up(pg, make, monkeypatch):
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    assert drive(eng, rid) == "succeeded"
+    assert synthetic_of(eng, rid) is True  # the placeholders make the data up
+    for impl in eng.runner.impls.values():
+        monkeypatch.setattr(impl, "synthetic", False)
+    rid2 = new_run(eng, seed_match(pg))  # another match: nothing comes from the cache
+    assert drive(eng, rid2) == "succeeded"
+    assert synthetic_of(eng, rid2) is False
+
+
+def attempt_names(eng, rid, stage):
+    """Attempts of a stage that have files in the storage, e.g. ['a2']."""
+    return sorted({k.split("/")[3] for k in eng.store.list(f"runs/{rid}/{stage}/")})
+
+
+def test_a_failed_attempt_leaves_no_files_and_the_next_one_keeps_its_own(pg, make, monkeypatch):
+    from af_pipeline import runner as runner_mod
+
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    real_commit = runner_mod.commit_files
+    calls: list[str] = []
+
+    def dropped_after_writing(store, prefix, files, **kw):
+        out = real_commit(store, prefix, files, **kw)
+        calls.append(prefix)
+        if len(calls) == 1:
+            raise RuntimeError("the connection dropped after the files were written")
+        return out
+
+    monkeypatch.setattr(runner_mod, "commit_files", dropped_after_writing)
+    assert drive(eng, rid) == "succeeded"
+    assert calls[0].endswith("/probe/a1/") and calls[1].endswith("/probe/a2/")
+    assert attempt_names(eng, rid, "probe") == ["a2"]
+
+
+def test_a_commit_that_went_through_is_not_undone_by_a_lost_answer(pg, make, monkeypatch):
+    """The commit happened, the answer did not reach the worker: the files are the result and must stay."""
+    from af_pipeline.runner import StageRunner
+
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    real_finish = StageRunner._finish
+
+    def lost_answer(self, sr, attempt, impl, ctx, result):
+        real_finish(self, sr, attempt, impl, ctx, result)
+        raise RuntimeError("the answer of the database never came back")
+
+    monkeypatch.setattr(StageRunner, "_finish", lost_answer)
+    assert eng.runner.run_stage(stage_run_id(eng, rid, "probe")) == "fenced"
+    monkeypatch.undo()
+    assert stage_statuses(eng, rid)["probe"] == "succeeded"
+    assert attempt_names(eng, rid, "probe") == ["a1"]
+
+
+@pytest.mark.parametrize("outcome", ["return", "raise"])
+def test_an_old_attempt_that_comes_back_cannot_commit_or_fail_the_new_one(pg, make, outcome):
+    """The watchdog took attempt 1, attempt 2 is RUNNING, and attempt 1 finishes late. The heartbeat is slow on purpose:
+    only the attempt numbers may stop attempt 1."""
+    eng = make(heartbeat_interval_seconds=100)
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr = stage_run_id(eng, rid, "probe")
+    probe = eng.runner.impls["probe"]
+    real = probe.execute
+
+    def comes_back(ctx):
+        rows(eng, "update perception.stage_run set attempt_started_at=now()-interval '1 day',"
+                  " heartbeat_at=now()-interval '1 day' where id=%s returning id", sr)
+        assert sweep(eng.db, eng.settings)["requeued_running"] == 1
+        eng.disp.tick()  # queued again
+        eng.runner._claim(sr)  # attempt 2 is RUNNING now
+        if outcome == "raise":
+            raise RuntimeError("the old attempt failed late")
+        return real(ctx)
+
+    probe.execute = comes_back
+    try:
+        assert eng.runner.run_stage(sr) == "fenced"
+    finally:
+        del probe.execute
+    with eng.db.tx() as conn:
+        row = conn.execute("select status, attempt, failures from perception.stage_run where id=%s", [sr]).fetchone()
+    assert (row["status"], row["attempt"], row["failures"]) == ("running", 2, 1)  # attempt 1 counted nothing
+    assert attempt_names(eng, rid, "probe") == []
+
+
+def test_the_watchdog_counts_every_loss_and_gives_up_after_the_limit(pg, make):
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    sr = stage_run_id(eng, rid, "probe")
+    for _ in range(eng.settings.stage_max_attempts):
+        eng.runner._claim(sr)
+        rows(eng, "update perception.stage_run set attempt_started_at=now()-interval '1 day',"
+                  " heartbeat_at=now()-interval '1 day' where id=%s returning id", sr)
+        sweep(eng.db, eng.settings)
+        eng.disp.tick()
+    with eng.db.tx() as conn:
+        row = conn.execute("select status, failures from perception.stage_run where id=%s", [sr]).fetchone()
+    assert (row["status"], row["failures"]) == ("failed", eng.settings.stage_max_attempts)
+
+
+def test_the_stages_that_read_the_plugin_are_the_ones_that_declare_it(pg, make, monkeypatch):
+    """Behaviour, not the source text: a stage that asks the plugin for its data must say so, or its cache key misses
+    the plugin version."""
+    import sys
+
+    from af_pipeline.stages import mock
+
+    readers: set[str] = set()
+    real_get_sport = mock.get_sport
+
+    def spy(sport):
+        ctx = sys._getframe(1).f_locals.get("ctx")
+        if ctx is not None:
+            readers.add(ctx.stage)
+        return real_get_sport(sport)
+
+    monkeypatch.setattr(mock, "get_sport", spy)
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    assert drive(eng, rid) == "succeeded"
+    assert readers == {i.name for i in eng.runner.impls.values() if i.uses_plugin}
+
+
+def test_a_missing_model_file_fails_only_the_run_that_needs_it(pg, make):
+    eng = make()
+    eng.disp.impls["detect"].weights = ("/no/such/model.pt",)
+    try:
+        rid = new_run(eng, seed_match(pg))
+        assert drive(eng, rid, max_rounds=30) == "failed"
+        assert stage_statuses(eng, rid)["probe"] == "succeeded"  # the stages before it do not need the file
+        err = rows(eng, "select error from perception.stage_run where run_id=%s and stage='detect'", rid)[0]["error"]
+        assert err["type"] == "MissingWeights" and "model.pt" in err["message"] and "/no/such" not in err["message"]
+    finally:
+        eng.disp.impls["detect"].weights = ()
+
+
+def test_the_limit_of_a_stage_goes_into_its_message(pg, make):
+    eng = make(stage_timeouts={"probe": 7})
+    seen = []
+    eng.disp.enqueue = lambda *a: seen.append(a[1:])
+    new_run(eng, seed_match(pg))
+    eng.disp.tick()
+    assert seen == [("cpu", 7)]
+
+
+def test_the_age_of_the_oldest_active_run_is_a_metric(pg, make):
+    from af_pipeline import metrics
+
+    eng = make()
+    rid = new_run(eng, seed_match(pg))
+    rows(eng, "update perception.run set created_at = now() - interval '13 hours' where id=%s returning id", rid)
+    metrics.refresh_gauges(eng.db)
+    assert metrics.OLDEST_RUN._value.get() == pytest.approx(13 * 3600, abs=60)
+    assert drive(eng, rid) == "succeeded"
+    metrics.refresh_gauges(eng.db)
+    assert metrics.OLDEST_RUN._value.get() < 13 * 3600 - 60

@@ -6,18 +6,23 @@ Queues: ``cpu`` and ``gpu``; the GPU worker runs with ``-Q gpu -c 1`` (one GPU t
 
 from __future__ import annotations
 
+import math
+
 from celery import Celery, signals
 
 from af_common.jsonlog import setup_logging
 from af_common.settings import get_settings
-from af_contracts import TASK_PROCESS_OUTBOX, TASK_RUN_STAGE, TASK_VALIDATE_VIDEO
-from af_pipeline.outbox import process_outbox
+from af_contracts import TASK_RUN_STAGE, TASK_VALIDATE_VIDEO
 from af_pipeline.runner import StageRunner
 from af_pipeline.runtime import Runtime, build_runtime
 from af_pipeline.validate import FfprobeProber, MockProber, validate_asset
 
 settings = get_settings()
 app = Celery("af_pipeline", broker=settings.redis_url)
+# Both are below the grace of the watchdog (HANG_GRACE_SECONDS + the heartbeat timeout): the old process is gone before the
+# stage is given to another one.
+SOFT_GRACE_SECONDS, HARD_GRACE_SECONDS = 60, 120
+
 app.conf.update(
     task_default_queue="cpu",
     task_acks_late=True,
@@ -25,11 +30,13 @@ app.conf.update(
     task_serializer="json",
     accept_content=["json"],
     broker_connection_retry_on_startup=True,
-    # Last resort for a stage that ignores its own time limit (see StageContext.check_cancelled). The process is
-    # killed, the heartbeat stops and the watchdog returns the stage to work.
-    task_time_limit=int(settings.stage_timeout_seconds) + 60,
+    # The order of the limits: a stage's own limit (heartbeat thread, see runner) < soft < hard < watchdog. The soft one
+    # raises in the task, the hard one kills the process as a last resort, and the watchdog returns the stage to work.
+    # A message of a stage carries the limits of its stage (enqueue_stage); these are for a message without them.
+    task_soft_time_limit=int(settings.longest_stage_timeout) + SOFT_GRACE_SECONDS,
+    task_time_limit=int(settings.longest_stage_timeout) + HARD_GRACE_SECONDS,
     # a message of a long task is not handed to a second worker while the first one is still at it
-    broker_transport_options={"visibility_timeout": int(settings.stage_timeout_seconds) + 600},
+    broker_transport_options={"visibility_timeout": int(settings.longest_stage_timeout) + 600},
     worker_hijack_root_logger=False,
 )
 
@@ -38,6 +45,7 @@ app.conf.update(
 def _logging(**_: object) -> None:
     """With a receiver here Celery does not install its own log format."""
     setup_logging()
+
 
 _rt: Runtime | None = None
 
@@ -63,14 +71,10 @@ def validate_video(asset_id: str) -> str:
     return validate_asset(rt.db, rt.settings, prober, asset_id)
 
 
-@app.task(name=TASK_PROCESS_OUTBOX)
-def process_outbox_task() -> int:
-    rt = runtime()
-    return process_outbox(rt.db, rt.stores_for_cleanup())
-
-
-def enqueue_stage(stage_run_id: str, queue: str) -> None:
-    app.send_task(TASK_RUN_STAGE, args=[stage_run_id], queue=queue)
+def enqueue_stage(stage_run_id: str, queue: str, limit_seconds: float) -> None:
+    app.send_task(TASK_RUN_STAGE, args=[stage_run_id], queue=queue,
+                  soft_time_limit=math.ceil(limit_seconds) + SOFT_GRACE_SECONDS,
+                  time_limit=math.ceil(limit_seconds) + HARD_GRACE_SECONDS)
 
 
 def enqueue_validation(asset_id: str) -> None:

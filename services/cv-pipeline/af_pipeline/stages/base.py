@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import io
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -13,15 +13,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import psycopg
-
-from af_common.db import Database
+from af_common.db import Conn, Database
 from af_common.settings import Settings
 from af_contracts import Gate
 from af_pipeline.config import get_path
-from af_pipeline.store import ArtifactStore
+from af_pipeline.process import run_child
+from af_pipeline.store import ArtifactStore, is_missing
 
-DbOps = Callable[[psycopg.Connection], None]
+DbOps = Callable[[Conn], None]
+WORKDIR = "af-stage-"
+
+
+def _remove_abandoned_workdirs() -> None:
+    """A worker that was killed leaves its directory, with gigabytes of video in it. The name has the process: when that is
+    gone, or is this one (it runs one stage at a time, and after a restart the numbers begin again), nobody needs it."""
+    if os.name != "posix":  # os.kill(pid, 0) is not a question on Windows
+        return
+    for path in Path(tempfile.gettempdir()).glob(WORKDIR + "*"):
+        pid = path.name[len(WORKDIR):].split("-")[0]
+        if not pid.isdigit():
+            continue
+        try:
+            if int(pid) != os.getpid():
+                os.kill(int(pid), 0)
+                continue  # it is alive
+        except ProcessLookupError:
+            pass
+        except OSError:  # it belongs to somebody else, so it exists
+            continue
+        shutil.rmtree(path, ignore_errors=True)
 
 
 class PermanentStageError(Exception):
@@ -36,6 +56,11 @@ class Fenced(Exception):
     """Attempt is stale (the watchdog took the stage or the run was cancelled): the result is discarded."""
 
 
+class ResourceExhausted(Exception):
+    """Out of memory or another resource. Retried like any failure, but counted in ``stage_run.resource_failures``: the
+    next attempt sees ``ctx.degrade`` and can take a smaller batch. The level used goes into the manifest of the result."""
+
+
 @dataclass
 class StageInput:
     stage: str
@@ -46,7 +71,7 @@ class StageInput:
 @dataclass
 class StageResult:
     # small files as bytes; large ones as a path inside ctx.workdir (uploaded in parts, never read into memory whole)
-    files: dict[str, bytes | Path] = field(default_factory=dict)
+    files: Mapping[str, bytes | Path] = field(default_factory=dict)
     gate: Gate = Gate.OK
     quality: dict[str, Any] = field(default_factory=dict)
     warnings: list[dict[str, Any]] = field(default_factory=list)
@@ -72,7 +97,12 @@ class StageContext:
         timed_out: threading.Event | None = None,
         cache_key: str | None = None,
         progress_cb: Callable[[float], None] | None = None,
+        time_limit_s: float | None = None,
+        declared_keys: tuple[str, ...] | None = None,
+        degrade: int = 0,
     ) -> None:
+        self.declared_keys = declared_keys  # None: no check (tests); otherwise the keys that are in the cache key
+        self.degrade = degrade  # attempts of this stage that ran out of resources before this one
         self.db = db
         self.store = store
         self.settings = settings
@@ -89,6 +119,7 @@ class StageContext:
         self._cache_key = cache_key
         self._workdir: Path | None = None
         self._progress_cb = progress_cb
+        self.time_limit_s = time_limit_s if time_limit_s is not None else settings.stage_timeout(stage)
         self._upstream_cache: dict[str, StageInput] = dict(deps)
 
     # --- internal ---
@@ -107,7 +138,11 @@ class StageContext:
     def check_cancelled(self) -> None:
         """Long stages call this in their loops: it is the only way to stop them early."""
         if self._timed_out.is_set():
-            raise StageTimeout(f"the stage ran longer than {self.settings.stage_timeout_seconds:g} s")
+            raise StageTimeout(f"the stage ran longer than {self.time_limit_s:g} s")
+        self.check_fenced()
+
+    def check_fenced(self) -> None:
+        """Only the fencing: a result that is ready is kept even if it came late, as long as the attempt is current."""
         if self._cancel.is_set():
             raise Fenced("stage attempt is no longer current")
 
@@ -120,7 +155,8 @@ class StageContext:
     def workdir(self) -> Path:
         """Temporary directory of this attempt; removed when the attempt ends."""
         if self._workdir is None:
-            self._workdir = Path(tempfile.mkdtemp(prefix=f"af-{self.stage}-"))
+            _remove_abandoned_workdirs()
+            self._workdir = Path(tempfile.mkdtemp(prefix=f"{WORKDIR}{os.getpid()}-{self.stage}-"))
         return self._workdir
 
     def cleanup(self) -> None:
@@ -161,38 +197,65 @@ class StageContext:
         return self._upstream_cache[stage]
 
     def read_bytes(self, stage: str, name: str) -> bytes:
-        return self.store.get(self.upstream(stage).prefix + name)
+        try:
+            return self.store.get(self.upstream(stage).prefix + name)
+        except Exception as e:  # noqa: BLE001 - the storages have different errors, see is_missing
+            self._refuse_missing(stage, name, e)
+            raise
 
     def fetch(self, stage: str, name: str) -> Path:
         """Download a large upstream file into the working directory."""
         path = self.workdir / f"{stage}-{Path(name).name}"
-        self.store.get_file(self.upstream(stage).prefix + name, path)
+        try:
+            self.store.get_file(self.upstream(stage).prefix + name, path)
+        except Exception as e:  # noqa: BLE001 - the storages have different errors, see is_missing
+            self._refuse_missing(stage, name, e)
+            raise
         return path
+
+    @staticmethod
+    def _refuse_missing(stage: str, name: str, e: Exception) -> None:
+        """A file of an upstream stage that is gone ends the run with a reason. Reading it again gets the same answer,
+        so it is not an outage that the dispatcher should wait out."""
+        if is_missing(e):
+            raise PermanentStageError(f"file {name} of stage {stage} is missing from the storage") from e
 
     def read_json(self, stage: str, name: str) -> Any:
         return json.loads(self.read_bytes(stage, name))
 
-    def read_table(self, stage: str, name: str):
-        import pyarrow.parquet as pq
-
-        return pq.read_table(io.BytesIO(self.read_bytes(stage, name)))
-
     def cfg(self, dotted: str) -> Any:
+        """A setting of the run. Only keys the stage declares in ``config_keys`` can be read: any other key would change
+        the result without changing the cache key. ``mock.fail`` is a test switch and stays out of the key on purpose."""
+        if self.declared_keys is not None and dotted not in self.declared_keys and dotted != "mock.fail":
+            raise PermanentStageError(f"stage {self.stage} reads {dotted}, which is not in its config_keys")
         return get_path(self.config, dotted)
+
+    def run_process(self, cmd: list[str], *, on_line: Callable[[str], None] | None = None,
+                    env: Mapping[str, str] | None = None) -> None:
+        """Run a child process (ffmpeg, a model) in its own group with a minimal environment. Cancel and the time limit
+        are checked while it runs; the group is killed when it ends. Raises ProcessFailed with the tail of stderr."""
+        run_child(cmd, check=self.check_cancelled, on_line=on_line, env=env)
 
 
 class StageImpl(ABC):
     name: str
-    version: str = "mock-1"
+    #: part of the cache key: a change of the code means a new version (no default: a stage must say its own)
+    version: str
+    #: True while the stage makes its data up (placeholders). A run is synthetic while one of its stages is
+    synthetic: bool = False
     #: config keys that affect the result (they go into the cache key)
     config_keys: tuple[str, ...] = ()
+    #: whether the result depends on the sport plugin (its version then goes into the cache key)
+    uses_plugin: bool = False
     #: whether the stage writes to the DB (if so, the rows must be rebuilt from artifacts on a cache hit)
     db_outputs: bool = False
+    #: model files the result depends on: their content hash goes into the cache key (see cache.weights_digest)
+    weights: tuple[str, ...] = ()
 
     def config_fingerprint(self, config: Mapping[str, Any]) -> dict[str, Any]:
         return {k: get_path(dict(config), k) for k in self.config_keys}
 
-    def external_inputs(self, conn: psycopg.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
+    def external_inputs(self, conn: Conn, run: Mapping[str, Any]) -> dict[str, Any]:
         """Inputs outside the artifacts (for example, manual calibration by the user) for the cache key."""
         return {}
 
