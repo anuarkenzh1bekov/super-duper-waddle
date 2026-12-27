@@ -252,6 +252,26 @@ def test_a_request_for_input_whose_commit_got_no_answer_is_recognized(pg, make):
     assert eng.runner.db.lost == 1 and stage_row(eng, rid, "calibrate")["status"] == "waiting_for_input"
 
 
+def test_an_old_attempt_cannot_ask_for_input_instead_of_the_new_one(pg, make, monkeypatch):
+    eng = make()
+    rid = new_run(eng, seed_match(pg), mock={"calibration": "needs_input"})
+    eng.disp.tick()
+    eng.runner.run_stage(stage_run_id(eng, rid, "probe"))
+    eng.disp.tick()
+    sr, impl = stage_run_id(eng, rid, "calibrate"), eng.runner.impls["calibrate"]
+
+    def execute(ctx):
+        result = type(impl).execute(impl, ctx)
+        with eng.db.tx() as conn:  # taken away and started by another worker in the meantime
+            conn.execute("update perception.stage_run set attempt=attempt+1, worker_id='another' where id=%s", [sr])
+        return result
+
+    monkeypatch.setattr(impl, "execute", execute, raising=False)
+    assert eng.runner.run_stage(sr) == "fenced"
+    r = stage_row(eng, rid, "calibrate")
+    assert (r["status"], r["worker_id"], r["needs_input"]) == ("running", "another", None)
+
+
 def test_a_heartbeat_of_an_old_attempt_does_not_keep_the_new_one_alive(pg, make):
     eng = make(heartbeat_interval_seconds=0.05)
     rid = new_run(eng, seed_match(pg))
@@ -562,6 +582,7 @@ def test_what_counts_as_an_outage():
 def test_a_database_that_vanished_without_a_word_is_noticed(pg):
     """The system would ask a silent connection for the first time after two hours; a worker would wait that long for an answer."""
     from af_common.db import Database
+    from af_common.settings import Settings
 
     db = Database(pg("pipeline_rw"))
     db.open()
@@ -569,5 +590,7 @@ def test_a_database_that_vanished_without_a_word_is_noticed(pg):
         with db._pool.connection() as conn:
             p = conn.info.get_parameters()
             assert int(p["keepalives_idle"]) + int(p["keepalives_interval"]) * int(p["keepalives_count"]) <= 60
+        # and when it is back, the pool must not sleep for longer than a worker may be silent
+        assert db._pool.reconnect_timeout <= Settings().heartbeat_timeout_seconds / 2
     finally:
         db.close()

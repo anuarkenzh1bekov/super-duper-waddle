@@ -220,7 +220,7 @@ def test_ordinals_that_somebody_must_have_counted_are_numbers(template):
 @pytest.mark.parametrize("template, refused", [
     ("Team a had {{r:$.data.n}} shots.", False), ("Team b had {{r:$.data.n}} shots.", True), ("side b: {{r:$.data.n}}.", True),
     ("Команда b: {{r:$.data.n}}.", True), ("TEAM B: {{r:$.data.n}}.", True),
-    ("It gave the team a lift, {{r:$.data.n}} in all.", False), ("Команда в атаке: {{r:$.data.n}}.", False),
+    ("It gave the team a lift, {{r:$.data.n}} in all.", False), ("The team a coach dreams of: {{r:$.data.n}}.", False), ("Команда в атаке: {{r:$.data.n}}.", False),
 ])
 def test_a_team_in_small_letters_is_a_team_and_an_article_is_not(template, refused):
     results = {"r": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}}}

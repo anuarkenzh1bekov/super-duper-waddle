@@ -55,7 +55,7 @@ OPPONENT = _words(r"opponents?|opposition|rivals?|other team|they|their|theirs",
                   r"қарсылас\w*|олар\w*")
 # Small Latin letters count too, but not the article in "gave the team a lift". Small Cyrillic ones do not: "команда в атаке",
 # "команда а" are a preposition and a conjunction.
-NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b|(?<!\bthe )(?<!\bour )(?<!their )\b(?i:team|side|команд\w*)\s+([ab])\b")
+NAMED = re.compile(r"\b(?i:team|side|команд\w*)\s+([ABАВ])\b|(?<!\b[Tt]he )(?<!\b[Oo]ur )(?<![Tt]heir )\b(?i:team|side|команд\w*)\s+([ab])\b")
 
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
 # looked for, so that "own half" and "финальной трети" pass while "a third of the passes" does not.

@@ -253,6 +253,8 @@ def test_a_guest_gets_the_files_of_the_report_and_no_others(env):
                 f"runs/{first}/viewer_chunks/a1/viewer/x.json%0a", f"matches/{mid}/video/x.bin"):
         assert media_auth(guest, key) == 403, key
     assert media_auth(env.client, f"runs/{first}/events/a1/events.json") == 200  # the admin may look at everything
+    for key in (f"matches/{mid}/%2e%2e/{uuid.uuid4()}/x", f"runs/{first}/%2e%2e/%2e%2e/backups/x", f"runs/{first}/proxy%2f..%2fx"):
+        assert media_auth(env.client, key) == 403, key  # nor does an encoded path lead the admin out of the folder it names
 
 
 def test_the_admin_stays_the_admin_after_opening_a_share_link(env, pg):
