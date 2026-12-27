@@ -91,6 +91,8 @@ def main() -> int:
     kinds = follow(c, state["latest_run_id"])
     check(kinds and kinds[-1] in ("run.finished", "run.snapshot"), "event stream ends with the run", kinds[-3:])
     wait("report is ready", lambda: c.get(m).json(), lambda x: x["status"] == "ready")
+    run = c.get(f"/v1/runs/{state['latest_run_id']}").json()
+    check(run.get("synthetic") is True, "run is marked as synthetic, its data is placeholder data", run)
 
     events = c.get(f"{m}/events", params={"limit": 500}).json()["items"]
     check(events, "events are in the report")
@@ -99,6 +101,12 @@ def main() -> int:
     r = c.get(media["video"], headers={"range": "bytes=0-9"})
     check(r.status_code == 206 and len(r.content) == 10, "video is served in ranges", (r.status_code, r.text[:300]))
     check(not [h for h in r.headers if h.startswith(("x-amz", "x-af"))], "no storage headers leak", dict(r.headers))
+    # the ETag is kept by MinIO and Caddy, so a browser that asks again gets 304 and no bytes. MinIO's own answer
+    # to If-None-Match is not checked by the unit tests: this line is the only proof of it.
+    etag = r.headers.get("etag", "")
+    check(bool(etag) and "no-cache" in r.headers.get("cache-control", ""), "video is revalidated", dict(r.headers))
+    r = c.get(media["video"], headers={"if-none-match": etag})
+    check(r.status_code == 304, "unchanged video answers 304", (r.status_code, r.text[:200]))
     check(c.head(media["video"]).status_code == 200, "HEAD works for video")
     check(c.get(media["viewer_index"]).status_code == 200, "index of the 2D viewer is served")
     check(guest.get(media["video"]).status_code == 401, "video is closed without a session")
@@ -125,6 +133,20 @@ def main() -> int:
                  lambda x: x["status"] != "running", timeout=200)
         check(h["status"] == "done", "answer is good", h["error"])
         print("      " + (h["answer_text"] or ""))
+
+    # a revoked link gets no media any more: the api is asked for every range request
+    check(c.delete(f"/v1/share-links/{link['id']}").status_code == 200, "share link is revoked")
+    r = guest.get(media["video"], headers={"range": "bytes=0-9"})
+    check(r.status_code in (401, 403), "revoked link gets no video", (r.status_code, r.text[:200]))
+
+    # without consent for processing nothing new is started or answered; the active runs are canceled by it
+    r = c.post(f"{m}/consent/withdraw", json={"scope": ["processing"], "requested_by": "smoke test"})
+    check(r.status_code == 200, "consent for processing is withdrawn", r.text)
+    r = c.post(f"{m}/runs", json={})
+    check(r.status_code == 422 and r.json().get("code") == "consent_required", "a new run is refused", r.text[:300])
+    r = c.post(f"{m}/questions", json={"text": "How many shots did each team take?"})
+    check(r.status_code >= 400 and r.json().get("code") in ("consent_required", "match_not_ready"),
+          "a question is refused without consent", (r.status_code, r.text[:300]))
 
     if not a.keep:
         check(c.delete(m).status_code == 202, "match is deleted")

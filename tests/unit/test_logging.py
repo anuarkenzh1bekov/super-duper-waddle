@@ -83,6 +83,7 @@ def test_known_failures_come_with_a_hint():
     ("http://m/b?X-Amz-Credential=KEY%2F2026&X-Amz-Signature=deadbeef", "deadbeef"),
     ("http://m/b?X-Amz-Credential=KEY%2F2026&X-Amz-Signature=deadbeef", "KEY%2F2026"),
     ("connect postgresql://api_rw:hunter2@db/af failed", "hunter2"),
+    ("cannot connect to redis://:hunter3@redis:6379/0", "hunter3"),
     ("host=db password=hunter2 user=x", "hunter2"),
     ("Authorization: Bearer abc.def-ghi", "abc.def-ghi"),
     ("key sk-ant-api03-abcDEF_123 rejected", "abcDEF_123"),

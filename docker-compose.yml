@@ -1,9 +1,15 @@
-# postgres, redis, minio, migrate, api, scheduler, cpu and gpu workers, agent, caddy.
+# postgres, backup, redis, minio, migrate, api, scheduler, cpu and gpu workers, agent, caddy.
 # First run: python scripts/make_env.py && docker compose up --build -d
+# Docker keeps at most 5 files of 10 MB per container: logs do not fill the disk
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "5"}
+
 x-app: &app
   build: {context: ., dockerfile: infra/docker/Dockerfile}
-  image: actionflow-app
+  image: ${AF_IMAGE:-actionflow-app}
   restart: unless-stopped
+  logging: *logging
   init: true
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
@@ -16,7 +22,7 @@ x-log-env: &log-env
 
 x-common-env: &common-env
   <<: *log-env
-  AF_REDIS_URL: redis://redis:6379/0
+  AF_REDIS_URL: redis://:${AF_REDIS_PASSWORD:?run python scripts/make_env.py --add-missing}@redis:6379/0
   AF_S3_ENDPOINT_URL: http://minio:9000
   AF_S3_BUCKET: actionflow
 
@@ -29,6 +35,7 @@ services:
   postgres:
     image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
     restart: unless-stopped
+    logging: *logging
     security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_USER: postgres
@@ -44,22 +51,56 @@ services:
       retries: 20
     networks: [internal]
 
+  # The database only: the video files stay in the volume of minio. Copy the dumps to another machine (docs/runbook.md).
+  backup:
+    image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    restart: unless-stopped
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 512m
+    entrypoint: [/bin/sh, /backup.sh]
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: actionflow
+      BACKUP_KEEP_DAYS: ${AF_BACKUP_KEEP_DAYS:-30}
+      AF_BACKUP_PASSPHRASE: ${AF_BACKUP_PASSPHRASE:-}  # empty = plain dumps; see infra/backup/backup.sh
+    # pgdata is there only for `df`: the check needs space on that disk. Without capabilities root cannot read it.
+    volumes: [./infra/backup/backup.sh:/backup.sh:ro, "${AF_BACKUP_DIR:-backups}:/backups", "pgdata:/pgdata:ro"]
+    healthcheck:
+      test: [CMD, /bin/sh, /backup.sh, check]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    networks: [internal]
+
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
+    logging: *logging
     security_opt: [no-new-privileges:true]
-    command: [redis-server, --save, "", --appendonly, "no"]  # queue is transport only, state lives in Postgres
+    # queue is transport only, state lives in Postgres
+    command: [redis-server, --save, "", --appendonly, "no", --requirepass, "${AF_REDIS_PASSWORD}"]
     mem_limit: 512m
+    environment:
+      REDISCLI_AUTH: ${AF_REDIS_PASSWORD}
     healthcheck:
-      test: [CMD, redis-cli, ping]
+      test: [CMD-SHELL, "redis-cli ping | grep -q PONG"]  # redis-cli exits with 0 even when the password is wrong
       interval: 5s
       retries: 20
-    networks: [internal]
+    networks: [queue]  # who can write here can start tasks, so the agent and caddy are kept out
 
   # The images of MinIO on Docker Hub were removed; this is a build of the same server that also contains mc.
   minio: &minio
     image: cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     restart: unless-stopped
+    logging: *logging
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     command: [server, /data]
@@ -109,8 +150,10 @@ services:
 
   api:
     <<: *app
+    networks: [internal, queue]
     command: [uvicorn, af_api.app:create_app, --factory, --host, 0.0.0.0, --port, "8000", --no-server-header,
               --timeout-graceful-shutdown, "10"]  # open event streams never end by themselves
+    stop_grace_period: 20s  # more than the graceful shutdown above, or Docker kills the api first
     read_only: true
     tmpfs: [/tmp]
     mem_limit: 1g
@@ -126,6 +169,8 @@ services:
       AF_COOKIE_SECURE: ${AF_COOKIE_SECURE:-true}
       AF_TRUST_FORWARDED_FOR: "true"  # only Caddy can reach the api, and it sets the header itself
       AF_ALLOW_FAILURE_INJECTION: ${AF_ALLOW_FAILURE_INJECTION:-false}
+      AF_DB_STATEMENT_TIMEOUT_SECONDS: "20"  # a request that takes longer is a bug, not a wait
+      AF_DB_LOCK_TIMEOUT_SECONDS: "5"
       AF_AGENT_URL: http://agent:8100
       AF_AGENT_SERVICE_TOKEN: ${AF_AGENT_SERVICE_TOKEN:-}
     healthcheck: &http-health
@@ -138,8 +183,10 @@ services:
 
   scheduler:
     <<: *app
+    networks: [internal, queue]
     command: [python, -m, af_pipeline.scheduler]
     mem_limit: 512m
+    stop_grace_period: 30s
     environment: &pipeline-env
       <<: *common-env
       AF_DATABASE_URL: postgresql://pipeline_rw:${AF_DB_PASSWORD_PIPELINE_RW}@postgres:5432/actionflow
@@ -149,13 +196,20 @@ services:
       AF_MOCK_STAGES: "true"  # there are no models yet
       AF_VIDEO_PROBE: ${AF_VIDEO_PROBE:-ffprobe}
       AF_PIPELINE_VERSION: ${AF_PIPELINE_VERSION:-dev}
+      AF_DB_STATEMENT_TIMEOUT_SECONDS: "300"
+      AF_DB_LOCK_TIMEOUT_SECONDS: "20"  # below the heartbeat timeout (60 s): a lock wait must not look like a dead worker
+      AF_STAGE_TIMEOUTS: ${AF_STAGE_TIMEOUTS:-{}}  # JSON, e.g. {"detect": 21600}; empty = the default for every stage
+      AF_PROXY_STAGE: ${AF_PROXY_STAGE:-ffmpeg}  # the real 720p video of the report; mock goes with AF_VIDEO_PROBE=mock
+      AF_FAILED_RUN_FILES_KEEP_DAYS: ${AF_FAILED_RUN_FILES_KEEP_DAYS:-30}
+      AF_OLD_RUN_FILES_KEEP_DAYS: ${AF_OLD_RUN_FILES_KEEP_DAYS:-0}
     healthcheck:
       <<: *http-health
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=4)"]
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/healthz', timeout=4)"]
     depends_on: *started
 
   worker-cpu: &worker
     <<: *app
+    networks: [internal, queue]
     command: [celery, -A, af_pipeline.celery_app, worker, -Q, cpu, -c, "2", --without-gossip, --without-mingle]
     mem_limit: 4g
     stop_grace_period: 60s  # a stage that does not finish in time is started again by the watchdog
@@ -201,6 +255,7 @@ services:
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    logging: *logging
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
@@ -219,6 +274,7 @@ services:
 
 networks:
   internal: {internal: true}
+  queue: {internal: true}
   egress: {}
 
-volumes: {pgdata: {}, miniodata: {}, caddy_data: {}}
+volumes: {pgdata: {}, miniodata: {}, caddy_data: {}, backups: {}}

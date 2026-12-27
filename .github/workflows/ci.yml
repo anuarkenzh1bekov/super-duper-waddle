@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 4 * * 1"  # every Monday: new holes in old dependencies are found without a push
 
 jobs:
   test:
@@ -27,12 +29,21 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install
-        run: pip install -c constraints.txt -e ".[all]" pglast && pip install ruff pip-audit
+        run: pip install -c constraints.txt -e ".[all]"
       - name: Lint
         run: ruff check .
+      - name: Types
+        run: mypy
+      - name: Caddyfile
+        # the same image as docker-compose.yml: a broken Caddyfile is found here, not at the first start
+        run: |
+          docker run --rm -e AF_SITE_ADDRESS=:80 -v "$PWD/infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
+            caddy validate --config /etc/caddy/Caddyfile
       - name: Dependency audit
         run: pip-audit --skip-editable
-        continue-on-error: true  # advisory: a new CVE in a dependency must not block unrelated work
+        # a new CVE must not block unrelated work, but the weekly run is red until it is dealt with
+        continue-on-error: ${{ github.event_name != 'schedule' }}
       - name: Unit and database tests
         run: pytest tests -q -p no:warnings -ra --junitxml=junit.xml
       - name: Report failures as annotations
@@ -52,13 +63,21 @@ jobs:
         run: |
           python scripts/make_env.py | tail -1 > "$RUNNER_TEMP/token"
           echo "::add-mask::$(cat "$RUNNER_TEMP/token")"
-          docker compose up --build -d --wait --wait-timeout 180 api caddy scheduler worker-cpu worker-gpu agent
+          docker compose up --build -d --wait --wait-timeout 180 api caddy scheduler worker-cpu worker-gpu agent backup
       - name: Walk through the product
         run: |
           pip install -c constraints.txt httpx
           docker run --rm --user 0 -v "$RUNNER_TEMP:/out" actionflow-app ffmpeg -loglevel error -y -f lavfi \
             -i testsrc2=size=1280x720:rate=25 -t 65 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /out/match.mp4
           AF_ADMIN_TOKEN="$(cat "$RUNNER_TEMP/token")" python scripts/smoke.py --video "$RUNNER_TEMP/match.mp4"
+      - name: Uploaded files against the ffprobe of the image
+        # the machine of the other job has no ffprobe, so these tests are skipped there
+        shell: bash  # with pipefail
+        run: |
+          docker run --rm --user 0 -v "$PWD:/src:ro" -w /src actionflow-app sh -c "
+            pip install -q --root-user-action=ignore -c constraints.txt pytest &&
+            python -m pytest tests/unit/test_processes.py tests/unit/test_proxy_stage.py -ra -p no:cacheprovider -p no:warnings" | tee "$RUNNER_TEMP/ffprobe.log"
+          if grep -q SKIPPED "$RUNNER_TEMP/ffprobe.log"; then exit 1; fi
       - name: Logs of the stack
         if: failure()
         run: docker compose ps -a && docker compose logs --tail 200

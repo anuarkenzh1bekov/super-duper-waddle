@@ -1,0 +1,91 @@
+# Alert rules for the Prometheus that scrapes prometheus.yml. Every metric named here is exported by the code; a test
+# in tests/unit/test_deployment.py checks that, and the label values and job names. promtool is not part of this stack,
+# so the syntax of the rules is not checked by it.
+groups:
+  - name: actionflow
+    rules:
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "the api does not answer its scrapes"
+
+      - alert: ApiServerErrors
+        # 503 of the questions is normal without a language model (agent_unavailable), so it is not counted here
+        expr: |
+          sum(rate(af_api_requests_total{status=~"5..", route!~".*/questions"}[10m]))
+            / sum(rate(af_api_requests_total[10m])) > 0.05
+          and sum(rate(af_api_requests_total[10m])) > 0.05
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "more than 5 % of the api answers are server errors"
+
+      - alert: SchedulerDown
+        expr: up{job="scheduler"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "the scheduler does not answer its scrapes"
+
+      - alert: SchedulerStalled
+        # the metrics thread answers even when the loop is stuck, so the loop itself is judged by its successful jobs
+        expr: |
+          up{job="scheduler"} == 1 and on()
+          ((sum(increase(af_scheduler_ticks_total{outcome="ok"}[10m])) == 0)
+            or absent(af_scheduler_ticks_total{outcome="ok"}))
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "the scheduler answers but its loop has not ticked for 10 minutes"
+
+      - alert: SchedulerJobFails
+        # one job that fails again and again does not stop the others. Some jobs run every few seconds and some once an
+        # hour, so the failures in a row are counted and not the failures per time
+        expr: af_scheduler_job_failures > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "the job '{{ $labels.task }}' of the scheduler keeps failing"
+
+      - alert: RunStuck
+        expr: af_oldest_active_run_seconds > 12 * 3600
+        labels: {severity: warning}
+        annotations:
+          summary: "a run was started more than 12 hours ago and is not finished"
+
+      - alert: StageFailed
+        expr: sum(af_stage_runs{status="failed"}) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "a stage of an active or recent run has failed"
+
+      - alert: WatchdogGaveUp
+        # the watchdog counts a stage that it marks as failed, after its attempts are used up
+        expr: increase(af_watchdog_total{action="failed"}[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "the watchdog has failed a stage in the last hour"
+
+      - alert: DeletedFilesDelayed
+        # normally minutes; the scheduler tries for about 21 hours before it gives up
+        expr: af_outbox_items{status="pending"} > 0
+        for: 2h
+        labels: {severity: warning}
+        annotations:
+          summary: "files of a deleted match have been waiting for their removal for 2 hours"
+
+      - alert: DeletedFilesRemain
+        # somebody asked for a deletion, and the video is still in the storage; see "Deletion did not clean the files"
+        expr: af_outbox_items{status="failed"} > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "files of a deleted match were not removed and nobody tries again"
+
+      - alert: AccessRefusalsSpike
+        # many 401, 403 or 429 answers at once: guessing of tokens or a client that does not stop
+        expr: sum(increase(af_api_requests_total{status=~"401|403|429"}[10m])) > 100
+        labels: {severity: warning}
+        annotations:
+          summary: "more than 100 refused requests (401, 403, 429) in 10 minutes"

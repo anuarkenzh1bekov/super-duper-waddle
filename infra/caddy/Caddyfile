@@ -1,15 +1,43 @@
 # Single entry point. AF_SITE_ADDRESS: ":80" for a local run, a domain name for https with an automatic certificate.
+
+# the log filter is shared by the access log and the default log, so a line of an error (a failed upstream,
+# a client that stopped a download) has no token and no full address either
+(af_log) {
+	format filter {
+		wrap json
+		request>uri regexp "/v1/shared/[^/?]+" "/v1/shared/REDACTED"
+		request>uri regexp "\?.*" "?REDACTED"
+		request>headers>Cookie delete
+		request>headers>Authorization delete
+		resp_headers>Set-Cookie delete
+		# addresses are personal data: the last part of each one is removed (IPv4 /24, IPv6 /48)
+		fields {
+			request>remote_ip ip_mask {
+				ipv4 24
+				ipv6 48
+			}
+			request>client_ip ip_mask {
+				ipv4 24
+				ipv6 48
+			}
+			request>headers>X-Forwarded-For ip_mask {
+				ipv4 24
+				ipv6 48
+			}
+		}
+	}
+}
+
+{
+	log {
+		import af_log
+	}
+}
+
 {$AF_SITE_ADDRESS::80} {
 	# tokens must not end up in logs
 	log {
-		format filter {
-			wrap json
-			request>uri regexp "/v1/shared/[^/?]+" "/v1/shared/REDACTED"
-			request>uri regexp "\?.*" "?REDACTED"
-			request>headers>Cookie delete
-			request>headers>Authorization delete
-			resp_headers>Set-Cookie delete
-		}
+		import af_log
 	}
 
 	header {
@@ -60,7 +88,8 @@
 				header_up Host minio:9000   # the signature covers the host
 				header_down -X-Amz-*
 				header_down -X-Minio-*
-				header_down Cache-Control "private, max-age=3600"
+				# a revoked link must stop working at once: a browser may keep the bytes, but it asks again every time
+				header_down Cache-Control "private, no-cache"
 				header_down Content-Security-Policy "default-src 'none'; sandbox"   # an uploaded file is never a page
 			}
 		}

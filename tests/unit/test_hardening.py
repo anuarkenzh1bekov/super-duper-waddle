@@ -78,6 +78,8 @@ def test_failed_upload_creation_aborts_the_s3_multipart():
                         def fetchone(s):
                             if "from core.match" in sql:
                                 return {"id": args[0]}
+                            if "consent_scope" in sql:
+                                return {"s": ["filming", "processing"]}
                             return None
                     if "insert into core.upload_session" in sql:
                         raise RuntimeError("db down")
