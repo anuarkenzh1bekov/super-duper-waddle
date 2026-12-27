@@ -54,19 +54,21 @@ class StageDef:
     queue: Queue
 
 
+# Every stage that a stage reads is listed, also when another dependency already needs it: the cache key holds the outputs of
+# the listed stages only, and a worker refuses to read any other one.
 _DEFS = (
     StageDef("probe", (), Queue.CPU),
     StageDef("proxy", ("probe",), Queue.CPU),
     StageDef("calibrate", ("probe",), Queue.GPU),
     StageDef("detect", ("probe",), Queue.GPU),
-    StageDef("track", ("detect",), Queue.CPU),
+    StageDef("track", ("probe", "detect"), Queue.CPU),
     StageDef("teams", ("track",), Queue.GPU),
-    StageDef("game_state", ("calibrate", "track", "teams"), Queue.CPU),
-    StageDef("events", ("game_state",), Queue.CPU),
-    StageDef("metrics", ("events",), Queue.CPU),
-    StageDef("clips", ("metrics", "proxy"), Queue.CPU),
-    StageDef("viewer_chunks", ("game_state", "events"), Queue.CPU),
-    StageDef("finalize", ("clips", "viewer_chunks", "proxy"), Queue.CPU),
+    StageDef("game_state", ("probe", "calibrate", "track", "teams"), Queue.CPU),
+    StageDef("events", ("probe", "teams", "game_state"), Queue.CPU),
+    StageDef("metrics", ("teams", "game_state", "events"), Queue.CPU),
+    StageDef("clips", ("probe", "proxy", "events", "metrics"), Queue.CPU),
+    StageDef("viewer_chunks", ("probe", "teams", "game_state", "events"), Queue.CPU),
+    StageDef("finalize", ("proxy", "events", "metrics", "clips", "viewer_chunks"), Queue.CPU),
 )
 
 STAGE_DEFS: dict[str, StageDef] = {d.name: d for d in _DEFS}

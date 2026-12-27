@@ -13,6 +13,7 @@ from typing import Any
 
 from af_common.db import Conn
 from af_common.hashing import canonical_json
+from af_pipeline.process import ProcessFailed
 from af_pipeline.stages.base import PermanentStageError, StageContext, StageImpl, StageResult
 from af_pipeline.validate import SAFE_INPUT
 
@@ -63,10 +64,22 @@ class FfmpegProxy(StageImpl):
                 ctx.progress(done / max(expected, 1))
 
         ttl = int(ctx.settings.stage_timeout(self.name)) + 60
-        ctx.run_process(command(self.source_url(asset["s3_key"], ttl), out, float(asset.get("fps") or 0)), on_line=on_line)
+        try:
+            ctx.run_process(command(self.source_url(asset["s3_key"], ttl), out, float(asset.get("fps") or 0)), on_line=on_line)
+        except ProcessFailed:
+            self._ask_storage(ctx, asset["s3_key"])
+            raise
         if done < expected - max(5_000, expected // 50):
             # ffmpeg takes a broken connection for the end of the file and reports success
+            self._ask_storage(ctx, asset["s3_key"])
             raise RuntimeError(f"the video ends at {done} ms instead of {expected} ms")
         fps = int(ctx.cfg("analysis_fps"))
         timebase = {"analysis_fps": fps, "duration_ms": expected, "n_frames": expected * fps // 1000, "cfr": True}
         return StageResult(files={"timebase.json": canonical_json(timebase), "proxy.mp4": out})
+
+    @staticmethod
+    def _ask_storage(ctx: StageContext, key: str) -> None:
+        """ffmpeg read the source by itself and does not always say what went wrong. If the storage does not answer now, its
+        own error is raised, and the stage waits (see outage) instead of losing an attempt."""
+        if not ctx.store.exists(key):
+            raise PermanentStageError("the uploaded video is not in the storage any more")

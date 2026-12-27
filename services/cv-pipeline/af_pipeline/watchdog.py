@@ -22,7 +22,9 @@ log = logging.getLogger("af.watchdog")
 
 HANG_GRACE_SECONDS = 120.0  # the worker stops an overdue stage itself; the watchdog is the last resort
 
-_DEAD = ("s.status='running' and (s.heartbeat_at < now() - make_interval(secs => %(hb)s)"
+# While the database was away no worker could send a heartbeat, so after its start everybody gets the whole time again.
+_SILENT = "greatest(heartbeat_at, pg_postmaster_start_time()) < now() - make_interval(secs => %(hb)s)"
+_DEAD = (f"s.status='running' and ({_SILENT}"
          " or s.attempt_started_at < now() - make_interval(secs => coalesce(s.time_limit_s::float8, %(longest)s)"
          " + %(grace)s))")
 # A queued stage gets its message again after a pause that doubles with every resend. The pause is what keeps this
@@ -63,7 +65,7 @@ def _return_running(db: Database, sr: dict, args: dict) -> str | None:
             " status = case when failures+1 >= %(max)s then 'failed' else 'pending' end,"
             " finished_at = case when failures+1 >= %(max)s then now() else null end,"
             " retry_at = now() + make_interval(secs => %(base)s * power(4, failures)),"
-            " error = case when heartbeat_at < now() - make_interval(secs => %(hb)s)"
+            f" error = case when {_SILENT}"
             "  then jsonb_build_object('type','WorkerLost','message','the worker stopped sending heartbeats (killed,"
             " out of memory or lost its database connection)')"
             "  else jsonb_build_object('type','StageTimeout','message','the stage did not stop at its time limit') end"

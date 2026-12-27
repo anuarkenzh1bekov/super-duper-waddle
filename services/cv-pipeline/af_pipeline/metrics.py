@@ -20,16 +20,19 @@ STAGES_BY_STATUS = Gauge("af_stage_runs", "Stage runs of active and recent runs"
 RUNS_BY_STATUS = Gauge("af_runs", "Runs by status", ["status"])
 OUTBOX = Gauge("af_outbox_items", "Deleted matches whose files are not removed yet", ["status"])
 WATCHDOG = Counter("af_watchdog_total", "Watchdog actions", ["action"])
-TICKS = Counter("af_scheduler_ticks_total", "Scheduler loop iterations", ["outcome"])
+# "loop" because there are two: jobs of the one that removes files say nothing about the one that moves the runs
+TICKS = Counter("af_scheduler_ticks_total", "Jobs done by the loops of the scheduler", ["loop", "outcome"])
 JOB_FAILURES = Gauge("af_scheduler_job_failures", "Failures in a row of a job of the scheduler loop, 0 = it works",
                      ["task"])  # not "job": Prometheus writes a label of that name itself
 QUEUED = Counter("af_stages_enqueued_total", "Stage messages sent to the broker")
 OLDEST_RUN = Gauge("af_oldest_active_run_seconds", "Age of the oldest run that is pending or running, 0 without one")
+OLDEST_CHECK = Gauge("af_oldest_unchecked_video_seconds", "How long the oldest video has been waiting for its check")
 # the series exist from the start: a counter that appears with its first event looks to increase() as if nothing happened
 for _action in ("requeued_running", "requeued_queued", "failed"):
     WATCHDOG.labels(_action)
-for _outcome in ("ok", "error"):
-    TICKS.labels(_outcome)
+for _loop in ("main", "files"):
+    for _outcome in ("ok", "error"):
+        TICKS.labels(_loop, _outcome)
 
 
 Health = Callable[[], tuple[bool, Mapping[str, Any]]]
@@ -77,6 +80,8 @@ def refresh_gauges(db: Database) -> None:
         runs = conn.execute("select status, count(*) as n from perception.run group by 1").fetchall()
         oldest = one(conn.execute("select coalesce(extract(epoch from now() - min(created_at)), 0)::float8 as age"
                                   " from perception.run where status in ('pending','running')"))["age"]
+        unchecked = one(conn.execute("select coalesce(extract(epoch from now() - min(uploaded_at)), 0)::float8 as age"
+                                     " from core.video_asset where status = 'validating'"))["age"]
         outbox = {r["status"]: r["n"] for r in conn.execute(
             "select status, count(*) as n from core.deletion_outbox where status <> 'done' group by 1")}
     STAGES_BY_STATUS.clear()
@@ -86,5 +91,6 @@ def refresh_gauges(db: Database) -> None:
     for r in runs:
         RUNS_BY_STATUS.labels(r["status"]).set(r["n"])
     OLDEST_RUN.set(oldest)
+    OLDEST_CHECK.set(unchecked)
     for status in ("pending", "failed"):
         OUTBOX.labels(status).set(outbox.get(status, 0))

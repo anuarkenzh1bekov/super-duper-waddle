@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -31,9 +32,18 @@ KILL_WAIT_SECONDS = 5.0
 TAIL_LINES = 10
 
 
+_NETWORK = re.compile(r"HTTP error (?:5\d\d|429)|Server returned 5|Connection (?:refused|reset|timed out)|Failed to resolve|"
+                      r"Network is unreachable|No route to host|Input/output error", re.IGNORECASE)
+
+
 class ProcessFailed(Exception):
     """The child exited with an error. The message has the last lines of its stderr, not the command: a command can
     carry signed addresses."""
+
+    def __init__(self, message: str, returncode: int = 1, *, network: bool = False) -> None:
+        super().__init__(message)
+        self.returncode = returncode  # negative: the number of the signal that killed it
+        self.network = network  # it could not read from the storage
 
 
 def minimal_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -78,7 +88,8 @@ def run_child(cmd: list[str], *, check: Callable[[], None], on_line: Callable[[s
             t.join(timeout=KILL_WAIT_SECONDS)
     if proc.returncode != 0:
         tail = redact(" | ".join(line.strip() for line in err_tail if line.strip()))  # before the cut: ffmpeg repeats addresses
-        raise ProcessFailed(f"{os.path.basename(cmd[0])} exited with code {proc.returncode}: {tail[-400:]}")
+        raise ProcessFailed(f"{os.path.basename(cmd[0])} exited with code {proc.returncode}: {tail[-400:]}", proc.returncode,
+                            network=bool(_NETWORK.search(tail)))
 
 
 def _pump(stream: IO[str], sink: Callable[[str], object], done: Callable[[], object] | None = None) -> None:

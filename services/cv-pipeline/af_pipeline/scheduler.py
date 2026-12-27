@@ -45,8 +45,8 @@ class Job:
 
 
 class Loop:
-    def __init__(self, jobs: list[Job], clock: Callable[[], float] = time.monotonic) -> None:
-        self.jobs, self.clock = jobs, clock
+    def __init__(self, jobs: list[Job], clock: Callable[[], float] = time.monotonic, name: str = "main") -> None:
+        self.jobs, self.clock, self.name = jobs, clock, name
         self.beat()
 
     def beat(self) -> None:
@@ -75,7 +75,7 @@ class Loop:
                 job.failures += 1
                 pause = max(job.every, min(job.every * 2 ** min(job.failures, 10), MAX_PAUSE_SECONDS))
                 job.due = now + pause
-                metrics.TICKS.labels("error").inc()
+                metrics.TICKS.labels(self.name, "error").inc()
                 metrics.JOB_FAILURES.labels(job.name).set(job.failures)
                 log.exception("scheduler job '%s' failed %d time(s) in a row, next try in %g s",
                               job.name, job.failures, pause)
@@ -83,7 +83,7 @@ class Loop:
             if job.failures:
                 log.info("scheduler job '%s' works again", job.name, extra={"failures": job.failures})
             job.failures, job.due = 0, now + job.every
-            metrics.TICKS.labels("ok").inc()
+            metrics.TICKS.labels(self.name, "ok").inc()
             metrics.JOB_FAILURES.labels(job.name).set(0)
         self.beat()
 
@@ -91,6 +91,7 @@ class Loop:
 def build_jobs(rt: Runtime, enqueue_stage: Callable[[str, str, float], None], enqueue_validation: Callable[[str], None],
                interval: float = 2.0, progress: Callable[[], None] = lambda: None) -> list[Job]:
     disp = Dispatcher(rt.db, rt.store, rt.settings, rt.impls, enqueue_stage)
+    failing_metrics: dict[Any, tuple[int, float]] = {}
     sent_at: dict[str, float] = {}  # asset id -> when its validation task was last sent again
 
     def dispatch() -> None:
@@ -122,7 +123,7 @@ def build_jobs(rt: Runtime, enqueue_stage: Callable[[str, str, float], None], en
 
     return [
         Job("dispatch runs", interval, dispatch),
-        Job("recalculate metrics after corrections", interval, lambda: refresh_metrics(rt.db)),
+        Job("recalculate metrics after corrections", interval, lambda: refresh_metrics(rt.db, failing_metrics)),
         Job("watchdog", 10, watchdog),
         Job("queue gauges", 10, lambda: metrics.refresh_gauges(rt.db)),
         Job("resend lost validations", 10, validations),
@@ -152,7 +153,7 @@ def main(interval: float = 2.0, stop: threading.Event | None = None) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
     rt = runtime()
-    files = Loop(cleanup_jobs(rt))
+    files = Loop(cleanup_jobs(rt), name="files")
     # a daemon: a removal in progress does not delay the stop, its lease ends and the next process repeats it
     cleanup = threading.Thread(target=files.run, args=(stop, interval), name="cleanup", daemon=True)
     cleanup.start()

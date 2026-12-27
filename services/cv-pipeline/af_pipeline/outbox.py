@@ -12,6 +12,7 @@ may have written files in the meantime.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -22,6 +23,28 @@ from af_pipeline.store import ArtifactStore
 log = logging.getLogger("af.outbox")
 MAX_ATTEMPTS = 30
 LEASE_SECONDS = 900
+_RUN_PREFIX = re.compile(r"runs/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/")
+
+
+class ForeignPrefix(Exception):
+    """The item asks to remove files that are not of its match. Nothing is removed."""
+
+
+def _check_prefixes(db: Database, item: dict[str, Any]) -> None:
+    """The prefixes come from core.delete_match, and no other role can change them. Still, what is removed here has no copy, so
+    they are looked at again: the folder of the match itself and folders of runs that do not exist any more."""
+    runs = []
+    for prefix in item["s3_prefixes"]:
+        if prefix == f"matches/{item['match_id']}/":
+            continue
+        m = _RUN_PREFIX.fullmatch(prefix)
+        if m is None:
+            raise ForeignPrefix(f"{prefix!r} does not belong to the match {item['match_id']}")
+        runs.append(m[1])
+    with db.tx() as conn:
+        alive = conn.execute("select id from perception.run where id = any(%s::uuid[]) limit 1", [runs]).fetchone()
+        if alive or conn.execute("select 1 from core.match where id=%s", [item["match_id"]]).fetchone():
+            raise ForeignPrefix(f"the files of {'the run ' + str(alive['id']) if alive else 'the match'} are still in use")
 
 
 def second_look_seconds() -> int:
@@ -65,15 +88,16 @@ def process_outbox(db: Database, stores: list[ArtifactStore], limit: int = 20) -
         fields = {"outbox_id": it["id"], "match_id": str(it["match_id"])}
         attempts = it["attempts"] + 1
         try:
+            _check_prefixes(db, it)
             n = sum(st.delete_prefix(prefix) for prefix in it["s3_prefixes"] for st in stores)
         except Exception as e:  # noqa: BLE001 - any storage error: the item stays and is tried again
-            final = attempts >= MAX_ATTEMPTS
+            final = attempts >= MAX_ATTEMPTS or isinstance(e, ForeignPrefix)
             pause = min(10 * 2 ** min(attempts - 1, 9), 3600)
             _finish(db, it, lease, status="failed" if final else it["status"], attempts=attempts,
                     error=f"{type(e).__name__}: {e}"[:300], next_look_seconds=pause)
             log.log(logging.ERROR if final else logging.WARNING,
                     "files of a deleted match were NOT removed; %s",
-                    "no attempts left, remove them by hand (see core.deletion_outbox)" if final
+                    "nobody tries again, look at last_error in core.deletion_outbox" if final
                     else f"next attempt in {pause} s", exc_info=True, extra={**fields, "attempts": attempts})
             continue
         second = it["status"] == "done"

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -145,14 +146,26 @@ class FakeS3:
         return self._url
 
 
+def ffprobe_says(monkeypatch, stderr, code="exit 1"):
+    """Instead of ffprobe a shell that writes this to stderr and ends so. Returns the list of the commands that were asked for."""
+    from af_pipeline import validate
+
+    seen, real = [], validate.run_child
+
+    def run(cmd, **kw):
+        seen.append(cmd)
+        return real(["sh", "-c", f'printf "%s\\n" "$1" >&2; {code}', "sh", stderr], **kw)
+
+    monkeypatch.setattr(validate, "run_child", run)
+    return seen
+
+
 def test_ffprobe_network_problem_is_not_the_fault_of_the_file(monkeypatch):
     from botocore.exceptions import EndpointConnectionError
 
     from af_pipeline.validate import FfprobeProber, ProbeUnavailable
 
-    refused = subprocess.CompletedProcess([], 1, "", "[tcp @ 0x5] Connection to tcp://127.0.0.1:9 failed: Connection refused\n")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: refused)
-
+    ffprobe_says(monkeypatch, "[tcp @ 0x5] Connection to tcp://127.0.0.1:9 failed: Connection refused")
     with pytest.raises(ProbeUnavailable, match="does not answer"):
         FfprobeProber(FakeS3(EndpointConnectionError(endpoint_url="http://minio"))).probe({"s3_key": "k"})
     with pytest.raises(ProbeUnavailable, match="could not download"):
@@ -173,13 +186,7 @@ def test_ffprobe_opens_only_real_containers(monkeypatch):
     """Checked on the arguments, because this machine may have no ffprobe."""
     from af_pipeline.validate import FfprobeProber
 
-    seen = []
-
-    def run(args, **kw):
-        seen.append(args)
-        return subprocess.CompletedProcess(args, 1, "", "[in#0 @ 0x1] Format not on whitelist \'mov,matroska,mpegts,avi\'\n")
-
-    monkeypatch.setattr(subprocess, "run", run)
+    seen = ffprobe_says(monkeypatch, "[in#0 @ 0x1] Format not on whitelist 'mov,matroska,mpegts,avi'")
     with pytest.raises(ValueError, match="cannot read the file"):  # a bad file, not a reason to try again
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
     formats = seen[0][seen[0].index("-format_whitelist") + 1].split(",")
@@ -286,16 +293,32 @@ def test_ffprobe_gets_none_of_the_secrets_of_the_worker(monkeypatch):
     from af_pipeline.validate import FfprobeProber
 
     monkeypatch.setenv("AF_S3_SECRET_KEY", "not-for-ffprobe")
-    seen: dict[str, str] = {}
-
-    def fake_run(*args, **kwargs):
-        seen.update(kwargs.get("env") or {})
-        return subprocess.CompletedProcess([], 1, "", "Invalid data found when processing input")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ValueError):
+    ffprobe_says(monkeypatch, "", code="env >&2; exit 1")
+    with pytest.raises(ValueError) as e:
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
-    assert "AF_S3_SECRET_KEY" not in seen and "PATH" in seen
+    assert "PATH=" in str(e.value) and "not-for-ffprobe" not in str(e.value)
+
+
+@pytest.mark.parametrize("stderr, code", [("", "kill -9 $$"), ("Cannot allocate memory", "exit 1"), ("", "sleep 30")],
+                         ids=["killed", "no memory", "too slow"])
+def test_a_check_that_was_stopped_says_nothing_about_the_file(monkeypatch, stderr, code):
+    """Before, a check killed by the system for its memory rejected a good video for ever."""
+    from af_pipeline.validate import FfprobeProber, ProbeStopped
+
+    ffprobe_says(monkeypatch, stderr, code)
+    start = time.monotonic()
+    with pytest.raises(ProbeStopped):
+        FfprobeProber(FakeS3({"size": 1}), timeout=1).probe({"s3_key": "k"})
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("stderr", ["HTTP error 503 Service Unavailable", "Server returned 403 Forbidden (access denied)"])
+def test_a_storage_that_refuses_is_not_the_fault_of_the_file(monkeypatch, stderr):
+    from af_pipeline.validate import FfprobeProber, ProbeUnavailable
+
+    ffprobe_says(monkeypatch, stderr)
+    with pytest.raises(ProbeUnavailable):
+        FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
 
 
 @pytest.mark.skipif(shutil.which("setpriv") is None, reason="setpriv is a part of the image")

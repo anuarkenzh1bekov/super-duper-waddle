@@ -146,3 +146,38 @@ def test_a_database_in_use_keeps_its_runs_and_marks_them_as_synthetic(old_db):
         # a run without any periods still takes the usual direction
         assert c.execute("select x_att_cm from read.events_effective").fetchone() == (9800,)
         assert c.execute("select to_regclass('perception.model_version')").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("old_db", [12], indirect=True)
+def test_questions_and_results_from_before_0013_stay_readable(old_db):
+    """0013 puts row rights on the questions and drops columns that the views named."""
+    dsn, upgrade = old_db
+    mid, run, asked, answered = (new_id() for _ in range(4))
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("insert into core.match (id, sport, title) values (%s,'football','old match')", [mid])
+        c.execute("insert into perception.run (id, match_id, status, config_hash) values (%s,%s,'succeeded','h')", [run, mid])
+        c.execute("insert into perception.active_run (match_id, run_id, mode) values (%s,%s,'auto')", [mid, run])
+        c.execute("insert into perception.stage_run (run_id, stage, queue, status) values (%s,'probe','cpu','running')", [run])
+        c.execute("insert into perception.metric (run_id, match_id, name, scope, team_side, value, unit, n_samples)"
+                  " values (%s,%s,'pass_accuracy','team','A',70,'%%',2)", [run, mid])
+        c.execute("insert into perception.clip (run_id, match_id, kind, t_start_ms, t_end_ms, reason_code)"
+                  " values (%s,%s,'review_moment',0,5000,'x')", [run, mid])
+        c.execute("insert into agent.hypothesis (id, match_id, question, status) values (%s,%s,'q','running'), (%s,%s,'q','done')",
+                  [asked, mid, answered, mid])
+    assert upgrade()[0] == "0013_review_fixes_2"
+
+    def as_role(role):
+        return psycopg.connect(psycopg.conninfo.make_conninfo(dsn, user=role, password=ROLE_PASSWORD))
+
+    with as_role("api_rw") as c:
+        assert c.execute("select count(*) from agent.hypothesis").fetchone() == (2,)
+    with as_role("agent_ro") as c:
+        assert c.execute("select count(*) from agent.hypothesis").fetchone() == (0,)
+        assert c.execute("select agent.close_stale(0)").fetchone() == (1,)  # the restart after the upgrade
+        c.execute("select set_config('app.match_ids', %s, true)", [str(mid)])
+        assert dict(c.execute("select id, status from agent.hypothesis").fetchall()) == {asked: "failed", answered: "done"}
+        assert c.execute("select value from read.metrics_effective").fetchall() == [(70,)]
+        assert c.execute("select t_end_ms from read.clips").fetchall() == [(5000,)]
+    with as_role("pipeline_rw") as c:
+        assert c.execute("select outages, first_outage_at from perception.stage_run").fetchall() == [(0, None)]
+        assert c.execute("select core.lock_match(%s, true)", [mid]).fetchone() == (True,)

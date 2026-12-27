@@ -5,7 +5,8 @@ The uploaded file is untrusted: ffprobe runs without a shell, with an allowlist 
 gets its first run created automatically.
 
 Only the file itself can cause a rejection. When the storage or ffprobe is not available the file stays in
-``validating`` and the scheduler sends the task again.
+``validating`` and the scheduler sends the task again. A check that was stopped before its end (time limit, no memory) says
+little about the file, so it is repeated, but only a few times.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-import subprocess
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -27,25 +28,29 @@ from af_common.runs import create_run, gate_error_code
 from af_common.s3 import S3Client
 from af_common.settings import Settings
 from af_contracts import RejectCode, WarningCode
-from af_pipeline.process import minimal_env
+from af_pipeline.process import ProcessFailed, run_child
 from af_sports import plugin_version
 
 log = logging.getLogger("af.validate")
 
 
-MAX_TIMEOUTS = 3
+MAX_STOPPED = 3
 # Real containers only. Playlists (hls, dash, concat) are text files with addresses that ffmpeg opens by itself: with them
 # an uploaded file could send requests to the internal network. Every other call of ffmpeg on an upload needs this too.
 SAFE_INPUT = ("-protocol_whitelist", "https,http,tcp,tls,crypto",
               "-format_whitelist", "mov,matroska,mpegts,avi")
-_NETWORK = re.compile(r"HTTP error|Server returned|Connection (?:refused|reset|timed out)|Failed to resolve|"
-                      r"Network is unreachable|Input/output error", re.IGNORECASE)
+_REFUSED = re.compile(r"HTTP error|Server returned", re.IGNORECASE)  # the storage answered, but not with the file
+_NO_MEMORY = re.compile(r"Cannot allocate memory", re.IGNORECASE)
 
 _TAG_TIME = re.compile(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)")
 
 
 class ProbeUnavailable(Exception):
     """The check could not be done (storage or ffprobe is not available); says nothing about the file."""
+
+
+class ProbeStopped(Exception):
+    """The check did not come to its end: time limit, or killed because the memory ran out. The file may be the reason or not."""
 
 
 class Prober(Protocol):
@@ -89,19 +94,25 @@ class FfprobeProber:
         except (BotoCoreError, ClientError) as e:
             raise ProbeUnavailable("the storage does not answer") from e
         url = self.s3.presign_get(asset["s3_key"], ttl=600)
+        out: list[str] = []
+        deadline = time.monotonic() + self.timeout
+
+        def in_time() -> None:
+            if time.monotonic() > deadline:
+                raise ProbeStopped(f"ffprobe did not finish in {self.timeout} s")
+
         try:
-            r = subprocess.run(  # noqa: S603 - arguments passed as a list, no shell
-                ["ffprobe", "-v", "error", *SAFE_INPUT, "-print_format", "json", "-show_streams", "-show_format", url],
-                capture_output=True, timeout=self.timeout, check=False, text=True, errors="replace",
-                env=minimal_env())  # the worker's own environment holds passwords and keys: ffprobe gets none of them
+            run_child(["ffprobe", "-v", "error", *SAFE_INPUT, "-print_format", "json", "-show_streams", "-show_format", url],
+                      check=in_time, on_line=out.append)
         except OSError as e:
             raise ProbeUnavailable("ffprobe did not start; is ffmpeg installed in this image?") from e
-        if r.returncode != 0:
-            why = r.stderr.strip()[-500:]
-            if _NETWORK.search(why):
-                raise ProbeUnavailable(f"ffprobe could not download the file: {why}")
-            raise ValueError(f"ffprobe cannot read the file (exit code {r.returncode}): {why}")
-        data = json.loads(r.stdout)
+        except ProcessFailed as e:
+            if e.network or _REFUSED.search(str(e)):
+                raise ProbeUnavailable(f"ffprobe could not download the file: {e}") from e
+            if e.returncode < 0 or _NO_MEMORY.search(str(e)):
+                raise ProbeStopped(f"ffprobe was stopped: {e}") from e
+            raise ValueError(f"ffprobe cannot read the file: {e}") from e
+        data = json.loads("\n".join(out))
         # a cover picture is a video stream too, but not the match
         video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"
                       and not (s.get("disposition") or {}).get("attached_pic")), None)
@@ -169,14 +180,13 @@ def _validate(db: Database, settings: Settings, prober: Prober, asset: dict[str,
     except ProbeUnavailable:
         log.warning("the video was not checked, the check will be repeated", exc_info=True)
         return "retry"
-    except subprocess.TimeoutExpired:
+    except ProbeStopped:
         with db.tx() as conn:
             n = one(conn.execute("select core.note_validation_attempt(%s) as n", [asset["id"]]))["n"] or 0
-        if n < MAX_TIMEOUTS:
-            log.warning("the check of the video did not finish in time (%d of %d), it will be repeated", n, MAX_TIMEOUTS,
-                        exc_info=True)
+        if n < MAX_STOPPED:
+            log.warning("the check of the video was stopped (%d of %d), it will be repeated", n, MAX_STOPPED, exc_info=True)
             return "retry"
-        log.warning("the video is rejected: the check never finishes in time", exc_info=True)
+        log.warning("the video is rejected: the check never comes to its end", exc_info=True)
         probe, ok, reject, warnings = {}, False, RejectCode.UNREADABLE, []
     except Exception:  # noqa: BLE001 - an untrusted file can break anything
         log.warning("the video is rejected: it cannot be read", exc_info=True)

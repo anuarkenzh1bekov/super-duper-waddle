@@ -5,6 +5,9 @@ to the runner). Each run is processed in its own transaction under a row lock on
 (``for update skip locked``), so several dispatcher instances do not interfere with each other. Artifact files for
 a cache hit are read between transactions: slow storage must not hold the run row.
 
+A run that is complete is finished and shown in a transaction of its own: showing it changes the match, and the match is
+always locked before the run.
+
 A run that cannot be processed does not stop the others. If the reason is not the infrastructure (database, storage),
 the run is failed after a few attempts with the reason written into its events.
 """
@@ -25,9 +28,9 @@ from af_common.db import Conn, Database, one
 from af_common.jsonlog import describe_exception, log_context
 from af_common.settings import Settings
 from af_contracts import RunStatus, StageStatus, deps_of, ready_stages
-from af_pipeline import cache
+from af_pipeline import cache, outage
 from af_pipeline.config import effective_config
-from af_pipeline.events import emit, lock_run
+from af_pipeline.events import emit, hold_match, lock_run
 from af_pipeline.runner import add_warnings
 from af_pipeline.stages.base import DbOps, StageImpl
 from af_pipeline.store import ArtifactStore, is_missing, stored_files
@@ -40,12 +43,8 @@ ACTIVE = (RunStatus.PENDING.value, RunStatus.RUNNING.value, RunStatus.WAITING_FO
 INFRASTRUCTURE = (psycopg.OperationalError, BotoCoreError, ClientError, OSError)
 MAX_RUN_ERRORS = 5
 BROKER_RETRY_SECONDS = 5
-# An infrastructure error that keeps coming back ends the work after this long. Without the bound a query that is
-# always too slow (statement_timeout is an OperationalError too) would be retried for ever. A real outage of a few
-# minutes goes through: the pauses grow to OUTAGE_MAX_PAUSE_SECONDS and the stage waits.
-OUTAGE_LIMIT_SECONDS = 1800.0
-OUTAGE_MIN_PASSES = 5
-OUTAGE_MAX_PAUSE_SECONDS = 300
+# An infrastructure error that keeps coming back ends the work (outage.LIMIT_SECONDS, outage.MIN_TRIES). Without the bound a
+# query that is always too slow (statement_timeout is an OperationalError too) would be retried for ever.
 # the outage marker goes away when the stage moves on; an error of an earlier real failure stays
 CLEAR_OUTAGE = "case when error ? 'outage_since' then null else error end"
 
@@ -109,7 +108,7 @@ class Dispatcher:
             if n & (n - 1) == 0:  # the 1st, 2nd, 4th, 8th... time: an outage is visible but does not flood the log
                 log.warning("the run was not advanced (%d passes in a row), the next pass tries again", n, exc_info=True)
             since = self._outage_since.setdefault(run_id, time.monotonic())
-            if n >= OUTAGE_MIN_PASSES and time.monotonic() - since >= OUTAGE_LIMIT_SECONDS:
+            if n >= outage.MIN_TRIES and time.monotonic() - since >= outage.LIMIT_SECONDS:
                 self._fail_for_outage(run_id, None, e)
             return
         n = self._errors[run_id] = self._errors.get(run_id, 0) + 1
@@ -125,7 +124,7 @@ class Dispatcher:
     def _stage_outage(self, run_id: Any, stage: str, e: Exception) -> None:
         """The infrastructure did not let a pending stage be prepared. The error is kept in the stage row, which then waits
         with a growing pause. The marker lives in the database, so a restart of the scheduler does not restart the clock.
-        After OUTAGE_LIMIT_SECONDS the stage fails with the reason. A failure to write the marker is only logged."""
+        After outage.LIMIT_SECONDS the stage fails with the reason. A failure to write the marker is only logged."""
         d = describe_exception(e)
         try:
             with self.db.tx() as conn:
@@ -139,14 +138,14 @@ class Dispatcher:
                     " where s.run_id=%(run)s and s.stage=%(stage)s and s.status='pending'"
                     " returning (s.error->>'outage_passes')::int as passes,"
                     " extract(epoch from clock_timestamp() - (s.error->>'outage_since')::timestamptz) as elapsed",
-                    {"type": d["type"], "msg": d["message"][:500], "max": OUTAGE_MAX_PAUSE_SECONDS,
+                    {"type": d["type"], "msg": d["message"][:500], "max": outage.MAX_PAUSE_SECONDS,
                      "base": BROKER_RETRY_SECONDS, "run": run_id, "stage": stage}).fetchone()
         except Exception:  # noqa: BLE001 - the pass is tried again on the next tick
             log.error("the outage of a stage could not be recorded", exc_info=True, extra={"stage": stage})
             return
         if row is None:
             return  # no longer pending: the run has moved on by itself
-        if row["passes"] < OUTAGE_MIN_PASSES or row["elapsed"] < OUTAGE_LIMIT_SECONDS:
+        if row["passes"] < outage.MIN_TRIES or row["elapsed"] < outage.LIMIT_SECONDS:
             if row["passes"] & (row["passes"] - 1) == 0:  # visible, but not in the log on every pass
                 log.warning("the stage cannot be prepared (%d passes in a row), it waits and is tried again",
                             row["passes"], exc_info=True, extra={"stage": stage})
@@ -157,7 +156,7 @@ class Dispatcher:
         """Ends the stage (or the run, when no stage can be blamed) with the reason the outage was given."""
         d = describe_exception(e)
         reason = {"type": d["type"], "message": (f"the database or the storage did not answer for"
-                                                 f" {OUTAGE_LIMIT_SECONDS / 60:g} minutes: {d['message']}")[:500]}
+                                                 f" {outage.LIMIT_SECONDS / 60:g} minutes: {d['message']}")[:500]}
         log.error("the outage lasts too long, the run is failed", extra={"stage": stage, "reason": reason["message"]})
         with self.db.tx() as conn:
             if lock_run(conn, run_id) not in ACTIVE:
@@ -184,7 +183,10 @@ class Dispatcher:
         sent = 0
         replays: dict[tuple[str, Any], _Replay] = {}
         while True:
-            to_enqueue, to_read = self._pass(run_id, replays)
+            to_enqueue, to_read, complete = self._pass(run_id, replays)
+            if complete:
+                self._complete(run_id)
+                return sent
             self._send(run_id, to_enqueue)
             sent += len(to_enqueue)
             if not to_read:
@@ -225,10 +227,10 @@ class Dispatcher:
                                  [BROKER_RETRY_SECONDS, [x[0] for x in batch[i:]]])
                 raise BrokerDown from e
 
-    def _pass(self, run_id: Any, replays: dict) -> tuple[list[tuple[Any, str, float]], list[tuple]]:
+    def _pass(self, run_id: Any, replays: dict) -> tuple[list[tuple[Any, str, float]], list[tuple], bool]:
         """One transaction: finish stages from the cache, queue the ready ones, update the run status.
 
-        Returns (stages to send, cache hits whose files must be read first)."""
+        Returns (stages to send, cache hits whose files must be read first, whether all stages are done)."""
         to_enqueue: list[tuple[Any, str, float]] = []
         to_read: list[tuple] = []
         self._stage_now[run_id] = None
@@ -242,11 +244,12 @@ class Dispatcher:
             except cache.MissingWeights as e:
                 no_weights[s] = {"type": type(e).__name__, "message": str(e)}
         with self.db.tx() as conn:
+            hold_match(conn, run_id)
             run = conn.execute(
                 "select * from perception.run where id = %s and status = any(%s) for update skip locked",
                 [run_id, list(ACTIVE)]).fetchone()
             if run is None:
-                return [], []
+                return [], [], False
             match = one(conn.execute("select * from core.match where id = %s", [run["match_id"]]))
             config = effective_config(run["config"], run["match_id"])
             progressed = True
@@ -276,8 +279,27 @@ class Dispatcher:
                     else:
                         self._queue(conn, rows[stage], key, dep_hashes, to_enqueue)
             self._stage_now[run_id] = None
-            self._refresh_run(conn, run)
-        return to_enqueue, to_read
+            complete = self._refresh_run(conn, run)
+        return to_enqueue, to_read, complete
+
+    def _complete(self, run_id: Any) -> None:
+        """All stages are done: finish the run and show it if it is the first one of its match. If the scheduler dies before
+        this, the next pass finds the run in the same state and comes here again."""
+        with self.db.tx() as conn:
+            conn.execute("select core.lock_match(match_id, true) from perception.run where id=%s", [run_id])
+            if lock_run(conn, run_id) not in ACTIVE:
+                return  # canceled in the meantime
+            rows = conn.execute("select stage, status from perception.stage_run where run_id=%s", [run_id]).fetchall()
+            if any(r["status"] != StageStatus.SUCCEEDED for r in rows):
+                return
+            # a run is synthetic while one of its stages makes its data up; a cached stage has the same implementation
+            synthetic = any(self.impls[r["stage"]].synthetic for r in rows)
+            conn.execute("update perception.run set status='succeeded', finished_at=now(), synthetic=%s,"
+                         " started_at=coalesce(started_at, now()) where id=%s", [synthetic, run_id])
+            # the first successful run of a match becomes active automatically
+            conn.execute("select perception.activate_run(match_id, id, 'auto') from perception.run where id=%s", [run_id])
+            emit(conn, run_id, "run.finished", None, {})
+        log.info("run finished")
 
     def _reuse(self, conn: Conn, run: dict, sr: dict, key: str, dep_hashes: dict,
                replay: _Replay) -> bool:
@@ -307,7 +329,8 @@ class Dispatcher:
             emit(conn, sr["run_id"], "stage.queued", sr["stage"], {"queue": upd["queue"]})
             to_enqueue.append((upd["id"], upd["queue"], self.settings.stage_timeout(sr["stage"])))
 
-    def _refresh_run(self, conn: Conn, run: dict) -> None:
+    def _refresh_run(self, conn: Conn, run: dict) -> bool:
+        """Bring the status of the run in line with its stages. True: all of them are done, see _complete."""
         rid = run["id"]
         rows = conn.execute("select stage, status, error from perception.stage_run where run_id=%s", [rid]).fetchall()
         st = [r["status"] for r in rows]
@@ -315,17 +338,9 @@ class Dispatcher:
         if S.FAILED in st:
             bad = next(r for r in rows if r["status"] == S.FAILED)
             self._fail_run(conn, rid, bad["stage"], bad["error"])
-            return
+            return False
         if all(s == S.SUCCEEDED for s in st):
-            # a run is synthetic while one of its stages makes its data up; a cached stage has the same implementation
-            synthetic = any(self.impls[r["stage"]].synthetic for r in rows)
-            conn.execute("update perception.run set status='succeeded', finished_at=now(), synthetic=%s,"
-                         " started_at=coalesce(started_at, now()) where id=%s", [synthetic, rid])
-            # the first successful run of a match becomes active automatically
-            conn.execute("select perception.activate_run(%s, %s, 'auto')", [run["match_id"], rid])
-            emit(conn, rid, "run.finished", None, {})
-            log.info("run finished")
-            return
+            return True
         busy = any(s in (S.QUEUED, S.RUNNING) for s in st)
         waiting = any(s == S.WAITING_FOR_INPUT for s in st)
         started = any(s != S.PENDING for s in st)
@@ -339,3 +354,4 @@ class Dispatcher:
                          " where id=%s", [new, rid])
             if run["status"] == RunStatus.PENDING.value:
                 emit(conn, rid, "run.started", None, {})
+        return False

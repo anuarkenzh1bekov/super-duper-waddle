@@ -1,8 +1,8 @@
 """Stage cache key and reuse of results within one match.
 
-Key = hash(stage name, implementation version, version of the sport plugin if the stage uses it, output_hash of direct
-dependencies, relevant part of config, external inputs such as manual calibration). Input hashes transitively cover
-everything that is upstream in the graph.
+Key = hash(stage name, implementation version, version of the sport plugin if the stage uses it, output_hash of the
+dependencies, relevant part of config, external inputs such as manual calibration). Only the listed dependencies are in it, so
+a stage may read nothing else: ``StageContext.upstream`` and ``StageContext.cfg`` refuse what is not declared.
 """
 
 from __future__ import annotations

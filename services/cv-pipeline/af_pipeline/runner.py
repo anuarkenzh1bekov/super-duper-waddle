@@ -8,6 +8,10 @@ files in S3 are written under the attempt's own prefix and mean nothing without 
 Stopping is cooperative: when the run fails, is canceled or deleted, or the time limit is over, the heartbeat thread
 raises a flag and the stage leaves at its next ``ctx.check_cancelled()``. A stage that never checks is killed by the
 Celery time limit, and the watchdog returns it to work.
+
+An outage of the database or the storage (see ``outage``) is waited out: the stage goes back to ``pending`` with a growing
+pause and keeps its attempts. A finished stage is not thrown away because of one bad moment of the database either: the
+transaction that saves an outcome is tried again for a while.
 """
 
 from __future__ import annotations
@@ -17,14 +21,16 @@ import math
 import socket
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from af_common.db import Database
+from af_common.db import Conn, Database
 from af_common.jsonlog import describe_exception, log_context
 from af_common.settings import Settings
 from af_contracts import Gate, deps_of
+from af_pipeline import outage
 from af_pipeline.config import effective_config
 from af_pipeline.events import emit, lock_run
 from af_pipeline.stages.base import (
@@ -42,6 +48,15 @@ log = logging.getLogger("af.runner")
 
 ACTIVE_RUN = "exists (select 1 from perception.run r where r.id = s.run_id" \
              " and r.status in ('pending','running','waiting_for_input'))"
+
+# How an attempt that did not succeed is counted, when the stage gives up, and how long it waits otherwise. A failure is the
+# fault of the stage. An outage is not: it has its own counter, which any other outcome sets back.
+_FAILURE = ("failures=failures+1, resource_failures=resource_failures+%(res)s, outages=0, first_outage_at=null",
+            "%(final)s or failures+1 >= %(max)s",
+            "%(base)s * power(4, failures)")
+_OUTAGE = ("outages=outages+1, first_outage_at=coalesce(first_outage_at, now())",
+           "outages+1 >= %(tries)s and coalesce(first_outage_at, now()) <= now() - make_interval(secs => %(limit)s)",
+           "least(%(longest)s, %(base)s * power(2, least(outages, 20)))")
 
 
 class StageRunner:
@@ -92,7 +107,7 @@ class StageRunner:
         except PermanentStageError as e:
             return self._fail(sr, attempt, e, permanent=True)
         except Exception as e:  # noqa: BLE001 - a stage may raise anything; the reason is logged and stored
-            return self._fail(sr, attempt, e, permanent=False)
+            return self._fail(sr, attempt, e, is_outage=outage.is_outage(e))
         finally:
             stop_hb.set()
             hb.join(timeout=5)
@@ -189,21 +204,27 @@ class StageRunner:
                                 self.settings.heartbeat_timeout_seconds, exc_info=True)
 
     # ------------------------------------------------------------------ outcomes
+    def _save(self, write: Callable[[Conn], str]) -> str:
+        """Run the transaction that saves the outcome of an attempt, again if the database is away or chose it as the victim of
+        a deadlock: the work of an hour must not be lost because of that. ``write`` may run after a commit whose answer was
+        lost, so it has to recognize its own result. The time is shorter than the heartbeat timeout: after that the stage
+        belongs to somebody else anyway."""
+        deadline = time.monotonic() + 0.75 * self.settings.heartbeat_timeout_seconds
+        pause = 0.2
+        while True:
+            try:
+                with self.db.tx() as conn:
+                    return write(conn)
+            except Exception as e:  # noqa: BLE001 - everything else is raised again
+                if not outage.database_is_away(e) or time.monotonic() + pause > deadline:
+                    raise
+                log.warning("the outcome of the stage was not saved, it is tried again in %g s", pause, exc_info=True)
+            time.sleep(pause)
+            pause = min(2 * pause, 5.0)
+
     def _finish(self, sr: dict, attempt: int, impl: StageImpl, ctx: StageContext, result: StageResult) -> str:
         if result.gate == Gate.WAITING_FOR_INPUT:
-            with self.db.tx() as conn:
-                lock_run(conn, sr["run_id"])
-                ok = conn.execute(
-                    "update perception.stage_run s set status='waiting_for_input', gate='waiting_for_input',"
-                    " needs_input=%s, worker_id=null where s.id=%s and s.status='running' and s.attempt=%s"
-                    " and " + ACTIVE_RUN + " returning s.id",
-                    [Jsonb(result.needs_input or {}), sr["id"], attempt]).fetchone()
-                if not ok:
-                    raise Fenced("lost the stage before waiting_for_input")
-                emit(conn, sr["run_id"], "stage.finished", sr["stage"], {"waiting_for_input": True})
-                # said at once: other branches may work for another hour
-                emit(conn, sr["run_id"], "run.needs_input", sr["stage"], result.needs_input or {})
-            return "waiting_for_input"
+            return self._save(lambda conn: self._write_waiting(conn, sr, attempt, result))
         if result.gate == Gate.FAILED:
             raise PermanentStageError("the quality gate of the stage failed: "
                                       + str(result.quality.get("reason", "no reason given")))
@@ -215,22 +236,49 @@ class StageRunner:
                                    meta={"stage": sr["stage"], "attempt": attempt, "version": impl.version,
                                          "degrade": sr["resource_failures"]})
         ops = impl.build_db_ops(ctx.run, ctx.match, result_files(result.files)) if impl.db_outputs else None
-        with self.db.tx() as conn:  # CAS and result writes go in one transaction
+
+        def write(conn: Conn) -> str:  # the compare-and-set and the rows of the result go in one transaction
             lock_run(conn, sr["run_id"])
             ok = conn.execute(
                 "update perception.stage_run s set status='succeeded', gate=%s, artifact_prefix=%s,"
-                " output_hash=%s, quality=%s, warnings=%s, progress=1, finished_at=now(), error=null, needs_input=null"
+                " output_hash=%s, quality=%s, warnings=%s, progress=1, finished_at=now(), error=null, needs_input=null,"
+                " outages=0, first_outage_at=null"
                 " where s.id=%s and s.status='running' and s.attempt=%s and " + ACTIVE_RUN + " returning s.id",
                 [result.gate.value, prefix, output_hash, Jsonb(result.quality), Jsonb(result.warnings), sr["id"],
                  attempt]).fetchone()
             if not ok:
+                # the prefix has the number of this attempt, so nobody else can have written it
+                if conn.execute("select 1 from perception.stage_run where id=%s and status='succeeded' and"
+                                " artifact_prefix=%s", [sr["id"], prefix]).fetchone():
+                    log.info("the result had been saved, only the answer of the database was lost")
+                    return "succeeded"
                 raise Fenced("commit rejected: attempt is stale or run is not active")
             if ops:
                 ops(conn)
             add_warnings(conn, sr["run_id"], sr["stage"], result.warnings)
             emit(conn, sr["run_id"], "stage.finished", sr["stage"], {"cached": False})
+            return "succeeded"
+
+        outcome = self._save(write)
         self._drop_checkpoints(ctx)
-        return "succeeded"
+        return outcome
+
+    def _write_waiting(self, conn: Conn, sr: dict, attempt: int, result: StageResult) -> str:
+        lock_run(conn, sr["run_id"])
+        ok = conn.execute(
+            "update perception.stage_run s set status='waiting_for_input', gate='waiting_for_input',"
+            " needs_input=%s, worker_id=null, outages=0, first_outage_at=null"
+            " where s.id=%s and s.status='running' and s.attempt=%s and " + ACTIVE_RUN + " returning s.id",
+            [Jsonb(result.needs_input or {}), sr["id"], attempt]).fetchone()
+        if not ok:
+            if conn.execute("select 1 from perception.stage_run where id=%s and status='waiting_for_input' and attempt=%s",
+                            [sr["id"], attempt]).fetchone():
+                return "waiting_for_input"  # saved before, only the answer was lost
+            raise Fenced("lost the stage before waiting_for_input")
+        emit(conn, sr["run_id"], "stage.finished", sr["stage"], {"waiting_for_input": True})
+        # said at once: other branches may work for another hour
+        emit(conn, sr["run_id"], "run.needs_input", sr["stage"], result.needs_input or {})
+        return "waiting_for_input"
 
     def _drop_checkpoints(self, ctx: StageContext) -> None:
         try:
@@ -238,39 +286,50 @@ class StageRunner:
         except Exception:  # noqa: BLE001 - the result is already saved
             log.warning("temporary parts of a finished stage were left in the storage", exc_info=True)
 
-    def _fail(self, sr: dict, attempt: int, err: BaseException, *, permanent: bool) -> str:
+    def _fail(self, sr: dict, attempt: int, err: BaseException, *, permanent: bool = False,
+              is_outage: bool = False) -> str:
         d = describe_exception(err)
         info = {"type": d["type"], "message": d["message"][:500], "where": d["where"]}
-        with self.db.tx() as conn:
+        count, give_up, pause = _OUTAGE if is_outage else _FAILURE
+        found: dict[str, Any] = {}
+
+        def write(conn: Conn) -> str:
             lock_run(conn, sr["run_id"])
             row = conn.execute(
-                "update perception.stage_run s set failures=failures+1,"
-                " resource_failures=resource_failures+%(res)s,"
-                " status = case when %(final)s or failures+1 >= %(max)s then 'failed' else 'pending' end,"
-                " retry_at = now() + make_interval(secs => %(base)s * power(4, failures)),"
+                f"update perception.stage_run s set {count},"
+                f" status = case when {give_up} then 'failed' else 'pending' end,"
+                f" retry_at = now() + make_interval(secs => {pause}),"
                 " error=%(err)s, worker_id=null,"
-                " finished_at = case when %(final)s or failures+1 >= %(max)s then now() else null end"
+                f" finished_at = case when {give_up} then now() else null end"
                 " where s.id=%(id)s and s.status='running' and s.attempt=%(attempt)s"
-                " returning s.status, s.failures, extract(epoch from retry_at - now())::float as pause",
+                " returning s.status, s.failures, s.outages, extract(epoch from retry_at - now())::float as pause",
                 {"final": permanent, "max": self.settings.stage_max_attempts, "err": Jsonb(info), "id": sr["id"],
                  "base": self.settings.stage_retry_base_seconds, "attempt": attempt,
-                 "res": int(isinstance(err, ResourceExhausted))}).fetchone()
-            if row:
-                failed = row["status"] == "failed"
-                emit(conn, sr["run_id"], "stage.failed" if failed else "stage.retry", sr["stage"],
-                     {"attempt": attempt, "error": {"type": info["type"], "message": info["message"]}})
-        if not row:
+                 "res": int(isinstance(err, ResourceExhausted)), "tries": outage.MIN_TRIES,
+                 "limit": outage.LIMIT_SECONDS, "longest": outage.MAX_PAUSE_SECONDS}).fetchone()
+            if not row:
+                return "fenced"
+            found.update(row)
+            failed = row["status"] == "failed"
+            emit(conn, sr["run_id"], "stage.failed" if failed else "stage.retry", sr["stage"],
+                 {"attempt": attempt, "error": {"type": info["type"], "message": info["message"]}})
+            return "failed" if failed else "retry"
+
+        outcome = self._save(write)
+        if outcome == "fenced":
             log.warning("stage failed, but the attempt was no longer current", exc_info=err)
             self._drop_unreferenced_attempt(sr, attempt)
             return "fenced"
         # this attempt never committed (a commit would have made the row succeeded): its files are garbage
         self._drop_attempt_files(sr, attempt)
-        fields = {"attempt": attempt, "failures": row["failures"], "max_failures": self.settings.stage_max_attempts}
-        if not failed:
-            log.warning("stage failed and will be retried in %g s", row["pause"], exc_info=err, extra=fields)
+        fields = {"attempt": attempt, "failures": found["failures"], "max_failures": self.settings.stage_max_attempts,
+                  "outages": found["outages"]}
+        if outcome == "retry":
+            log.warning("the database or the storage did not answer, the stage waits %g s" if is_outage
+                        else "stage failed and will be retried in %g s", found["pause"], exc_info=err, extra=fields)
             return "retry"
-        log.error("stage failed for good: %s", "a retry cannot fix this error" if permanent else "no attempts left",
-                  exc_info=err, extra=fields)
+        why = "a retry cannot fix this error" if permanent else "the outage lasts too long" if is_outage else "no attempts left"
+        log.error("stage failed for good: %s", why, exc_info=err, extra=fields)
         return "failed"
 
 

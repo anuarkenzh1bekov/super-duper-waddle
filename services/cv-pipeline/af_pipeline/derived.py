@@ -3,33 +3,50 @@
 from __future__ import annotations
 
 import logging
+import time
+from typing import Any
 
 from af_common.db import Database, one, set_scope
 from af_common.jsonlog import log_context
+from af_pipeline.events import hold_match
 from af_sports import event_metrics, get_sport
 
 log = logging.getLogger("af.metrics")
 MAX_EVIDENCE = 50
+MAX_PAUSE_SECONDS = 600
 
 
-def refresh_metrics(db: Database, limit: int = 20) -> int:
-    """Recompute event-based metrics of runs whose corrections changed. Returns how many runs were updated."""
+def refresh_metrics(db: Database, failing: dict[Any, tuple[int, float]] | None = None, limit: int = 20) -> int:
+    """Recompute event-based metrics of runs whose corrections changed. Returns how many runs were updated.
+
+    ``failing`` is the memory of the caller between two passes: run id -> (failures in a row, when to try again). A run that
+    fails waits longer and longer, so a few broken ones do not take the places of all the others."""
+    failing = {} if failing is None else failing
     with db.tx() as conn:
-        todo = [r["run_id"] for r in conn.execute(
+        waiting = [r["run_id"] for r in conn.execute(
             "select f.run_id from perception.metrics_refresh f join perception.active_run a on a.run_id = f.run_id"
-            " where f.done_version < f.version order by f.run_id limit %s", [limit])]
+            " where f.done_version < f.version order by f.done_at nulls first, f.run_id")]
+    for run_id in set(failing) - set(waiting):
+        del failing[run_id]
+    now = time.monotonic()
     done = 0
-    for run_id in todo:
+    for run_id in [r for r in waiting if r not in failing or failing[r][1] <= now][:limit]:
         with log_context(run_id=run_id):
             try:
                 done += _refresh_one(db, run_id)
-            except Exception:  # noqa: BLE001 - one broken match must not stop the others; retried on the next pass
-                log.exception("metrics were not recalculated after a correction; old values stay marked as pending")
+                failing.pop(run_id, None)
+            except Exception:  # noqa: BLE001 - one broken match must not stop the others
+                n = failing.get(run_id, (0, 0.0))[0] + 1
+                pause = min(2 ** min(n, 10), MAX_PAUSE_SECONDS)
+                failing[run_id] = (n, time.monotonic() + pause)
+                log.exception("metrics were not recalculated after a correction; old values stay marked as pending, next"
+                              " try in %d s", pause)
     return done
 
 
 def _refresh_one(db: Database, run_id) -> bool:
     with db.tx() as conn:
+        hold_match(conn, run_id)
         # the version is read before the events: a correction committed meanwhile leaves the run marked as pending
         row = conn.execute("select f.version, f.match_id, m.sport from perception.metrics_refresh f"
                            " join core.match m on m.id = f.match_id where f.run_id=%s and f.done_version < f.version"

@@ -13,6 +13,7 @@ import pytest
 from af_common.hashing import canonical_json
 from af_common.settings import Settings
 from af_contracts import STAGES
+from af_pipeline import validate
 from af_pipeline.process import ProcessFailed
 from af_pipeline.runtime import real_stages
 from af_pipeline.stages import registry
@@ -74,6 +75,7 @@ def make(path, *args):
 def context(tmp_path, key, *, duration_ms, fps, cancel=None, progress=None):
     store = LocalStore(tmp_path / "store")
     store.put("probe/probe.json", canonical_json({"duration_ms": duration_ms}))
+    store.put(key, b"the video itself is served by the site")
     return StageContext(db=None, store=store, settings=Settings(), run={"id": "r"}, match={"id": "m", "sport": "football"},
                         assets=[{"s3_key": key, "fps": fps}], config={"analysis_fps": 10}, stage="proxy", attempt=1,
                         stage_run_id="s", deps={"probe": StageInput("probe", "probe/", "h")},
@@ -145,6 +147,32 @@ def test_a_cancelled_run_stops_ffmpeg(tmp_path, site):
         FfmpegProxy(site.url).execute(ctx)
 
 
+@needs_ffmpeg
+def test_a_storage_that_goes_away_is_an_outage_and_not_a_bad_video(tmp_path, site, monkeypatch):
+    """ffmpeg reads the source by itself and calls a lost connection the end of the file."""
+    from botocore.exceptions import EndpointConnectionError
+
+    from af_pipeline.outage import is_outage
+
+    def away(self, key):
+        raise EndpointConnectionError(endpoint_url="http://minio")
+
+    make(site.root / "cut.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-t", "3", "-c:v", "libx264",
+         "-preset", "ultrafast")
+    ctx = context(tmp_path, "cut.mp4", duration_ms=60_000, fps=25.0)
+    monkeypatch.setattr(LocalStore, "exists", away)
+    with pytest.raises(EndpointConnectionError) as e:
+        FfmpegProxy(site.url).execute(ctx)
+    assert is_outage(e.value)
+
+
+def test_a_source_that_is_gone_is_not_tried_again(tmp_path):
+    ctx = context(tmp_path, "gone.mp4", duration_ms=5000, fps=25.0)
+    (tmp_path / "store" / "gone.mp4").unlink()
+    with pytest.raises(PermanentStageError, match="not in the storage"):
+        FfmpegProxy._ask_storage(ctx, "gone.mp4")
+
+
 def test_two_videos_in_one_run_are_refused():
     with pytest.raises(PermanentStageError, match="one video"):
         FfmpegProxy(lambda key, ttl: "").execute(SimpleNamespace(assets=[1, 2]))
@@ -156,7 +184,7 @@ def test_a_cover_picture_is_not_the_match(monkeypatch):
                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "25/1",
                 "r_frame_rate": "25/1", "duration": "60.0", "disposition": {"attached_pic": 0}}]
     answer = json.dumps({"streams": streams, "format": {"duration": "60.0"}})
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, answer, ""))
+    monkeypatch.setattr(validate, "run_child", lambda cmd, *, check, on_line: [on_line(x) for x in answer.splitlines()])
     s3 = SimpleNamespace(head=lambda key: {"size": 1}, presign_get=lambda key, ttl: "http://store/v")
     assert FfprobeProber(s3).probe({"s3_key": "v"})["height"] == 1080
     cmd = command("http://store/v", Path("out.mp4"), 25.0)

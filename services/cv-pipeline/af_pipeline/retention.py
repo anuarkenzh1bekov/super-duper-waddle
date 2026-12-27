@@ -15,6 +15,7 @@ from typing import Any
 
 from af_common.db import Conn, Database
 from af_common.settings import Settings
+from af_pipeline.outage import is_outage
 from af_pipeline.store import ArtifactStore
 
 log = logging.getLogger("af.retention")
@@ -58,11 +59,14 @@ def expire_runs(db: Database, s: Settings) -> int:
 
 
 def remove_expired(db: Database, stores: list[ArtifactStore]) -> int:
+    """One run whose files cannot be removed does not keep the others: it goes to the end of the line and is tried again after
+    another ``GRACE_SECONDS``. The error is raised when the others are done, so that the job is reported as failing."""
     with db.tx() as conn:
         found = conn.execute("select id from perception.run where files_removed_at is null"
                              "   and files_expired_at < now() - make_interval(secs => %s)"
                              f" order by files_expired_at limit {BATCH}", [GRACE_SECONDS]).fetchall()
     n = 0
+    failed: Exception | None = None
     for row in found:
         run_id = row["id"]
         with db.tx() as conn:
@@ -73,14 +77,27 @@ def remove_expired(db: Database, stores: list[ArtifactStore]) -> int:
                 conn.execute("update perception.run set files_expired_at = null where id = %s", [run_id])
                 log.info("the files of an old run are used by another one and stay", extra={"run_id": str(run_id)})
                 continue
-        n_files = sum(st.delete_prefix(f"runs/{run_id}/") for st in stores)  # an error: the job is tried again
+        try:
+            n_files = sum(st.delete_prefix(f"runs/{run_id}/") for st in stores)
+        except Exception as e:  # noqa: BLE001 - see above
+            if is_outage(e):
+                raise  # the next run would wait for the same storage
+            log.warning("the files of an old run were not removed", exc_info=True, extra={"run_id": str(run_id)})
+            with db.tx() as conn:
+                conn.execute("update perception.run set files_expired_at = now() where id = %s", [run_id])
+            failed = e
+            continue
         with db.tx() as conn:
             conn.execute("update perception.run set files_removed_at = now() where id = %s", [run_id])
         log.info("files of an old run removed", extra={"run_id": str(run_id), "n_files": n_files})
         n += 1
+    if failed is not None:
+        raise failed
     return n
 
 
 def sweep_files(db: Database, s: Settings, stores: list[ArtifactStore]) -> None:
-    remove_expired(db, stores)
-    expire_runs(db, s)
+    try:
+        remove_expired(db, stores)
+    finally:  # marking needs only the database: a storage that is away does not stop it
+        expire_runs(db, s)

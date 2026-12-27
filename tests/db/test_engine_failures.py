@@ -13,7 +13,7 @@ from af_common.db import connect
 from af_pipeline import scheduler
 from af_pipeline.outbox import process_outbox
 from af_pipeline.stages.base import StageResult
-from af_pipeline.validate import MockProber, ProbeUnavailable, validate_asset
+from af_pipeline.validate import MockProber, ProbeStopped, ProbeUnavailable, validate_asset
 from af_pipeline.watchdog import sweep
 from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses
 
@@ -379,11 +379,9 @@ def test_storage_outage_does_not_reject_the_video(pg, make, caplog):
 
 
 def test_video_that_always_times_out_is_rejected_after_three_attempts(pg, make):
-    import subprocess
-
     eng = make()
     aid = new_asset(pg, seed_match(pg, ready_video=False))
-    out = [validate_asset(eng.db, eng.settings, Broken(subprocess.TimeoutExpired("ffprobe", 60)), aid) for _ in range(3)]
+    out = [validate_asset(eng.db, eng.settings, Broken(ProbeStopped("no answer in 60 s")), aid) for _ in range(3)]
     assert out == ["retry", "retry", "rejected"]
 
 
@@ -519,11 +517,11 @@ def test_a_cached_stage_with_a_lost_file_is_computed_again(pg, make):
 
 def test_a_query_that_is_always_too_slow_fails_its_stage(pg, make, monkeypatch):
     """statement_timeout is an OperationalError: before, the stage was retried for ever and the run never ended."""
-    from af_pipeline import dispatcher
+    from af_pipeline import dispatcher, outage
 
     eng = make()
-    monkeypatch.setattr(dispatcher, "OUTAGE_MIN_PASSES", 3)
-    monkeypatch.setattr(dispatcher, "OUTAGE_LIMIT_SECONDS", 0.0)
+    monkeypatch.setattr(outage, "MIN_TRIES", 3)
+    monkeypatch.setattr(outage, "LIMIT_SECONDS", 0.0)
     monkeypatch.setattr(dispatcher, "BROKER_RETRY_SECONDS", 0)
 
     def too_slow(self, conn, sr, key, dep_hashes, to_enqueue):

@@ -120,7 +120,6 @@ class StageContext:
         self._workdir: Path | None = None
         self._progress_cb = progress_cb
         self.time_limit_s = time_limit_s if time_limit_s is not None else settings.stage_timeout(stage)
-        self._upstream_cache: dict[str, StageInput] = dict(deps)
 
     # --- internal ---
     @property
@@ -182,19 +181,12 @@ class StageContext:
 
     # --- reading artifacts of upstream stages ---
     def upstream(self, stage: str) -> StageInput:
-        """Artifacts of any successfully finished stage of this run (transitive dependencies
-        are covered by the direct-dependency hashes in the cache key)."""
-        if stage not in self._upstream_cache:
-            with self.db.tx() as conn:
-                row = conn.execute(
-                    "select artifact_prefix, output_hash from perception.stage_run "
-                    "where run_id = %s and stage = %s and status = 'succeeded'",
-                    [self.run["id"], stage],
-                ).fetchone()
-            if not row:
-                raise PermanentStageError(f"upstream stage {stage} has no artifacts")
-            self._upstream_cache[stage] = StageInput(stage, row["artifact_prefix"], row["output_hash"])
-        return self._upstream_cache[stage]
+        """Artifacts of a stage this one depends on. Any other stage is refused: its output is not in the cache key, so a
+        change of it would silently give old results. That it is a dependency of a dependency does not help, because a stage
+        in between can give the same output for different inputs."""
+        if stage not in self.deps:
+            raise PermanentStageError(f"stage {self.stage} reads {stage}, which is not among its dependencies (af_contracts/stages.py)")
+        return self.deps[stage]
 
     def read_bytes(self, stage: str, name: str) -> bytes:
         try:

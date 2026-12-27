@@ -148,7 +148,7 @@ def test_views_with_match_data_are_closed_and_functions_are_not_public(pg):
         options = dict(c.execute("select relname, reloptions from pg_class c join pg_namespace n on n.oid=c.relnamespace"
                                  " where n.nspname='read' and relkind='v'").fetchall())
         public = c.execute("select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid=p.pronamespace"
-                           " where n.nspname in ('core','perception','read') and p.prorettype <> 'trigger'::regtype"
+                           " where n.nspname in ('core','perception','read','agent') and p.prorettype <> 'trigger'::regtype"
                            " and has_function_privilege('metrics_ro', p.oid, 'execute')").fetchall()
     reference = {"sport_event_types", "metric_defs", "sport_zones"}
     assert {v for v, o in options.items() if "security_barrier=true" not in (o or [])} == reference
@@ -188,16 +188,58 @@ def test_migrations_are_idempotent(pg):
 def test_agent_role_writes_only_the_agent_schema_and_api_only_reads_it(pg):
     mid = seed_match(pg)
     hid = new_id()
-    with conn(pg, "agent_ro") as c:
+    with conn(pg, "agent_ro") as c, c.transaction():
+        c.execute("select set_config('app.match_ids', %s, true)", [str(mid)])
         c.execute("insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [hid, mid])
-        c.execute("update agent.hypothesis set status='done' where id=%s", [hid])
+        assert c.execute("update agent.hypothesis set status='done' where id=%s", [hid]).rowcount == 1
+        # an answer that was given stays as it is
+        assert c.execute("update agent.hypothesis set answer_text='another one' where id=%s", [hid]).rowcount == 0
+    with conn(pg, "agent_ro") as c:
         denied(c, "delete from agent.hypothesis where id=%s", [hid])
+        for column in ("match_id", "question", "run_id", "created_at"):
+            denied(c, f"update agent.hypothesis set {column}=null where id=%s", [hid])
     with conn(pg, "api_rw") as c:
         assert c.execute("select status from agent.hypothesis where id=%s", [hid]).fetchone()[0] == "done"
         denied(c, "update agent.hypothesis set status='failed' where id=%s", [hid])
         denied(c, "insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [new_id(), mid])
     with conn(pg, "metrics_ro") as c:
         denied(c, "select * from agent.hypothesis")
+
+
+def test_the_agent_writes_only_about_the_match_in_its_scope(pg):
+    mine, other = seed_match(pg), seed_match(pg)
+    theirs = new_id()
+    with conn(pg, None) as c:
+        c.execute("insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')", [theirs, other])
+    with conn(pg, "agent_ro") as c:
+        insert = "insert into agent.hypothesis (id, match_id, question) values (%s,%s,'q')"
+        for scope in ("", "*", str(mine)):
+            with c.transaction():
+                c.execute("select set_config('app.match_ids', %s, true)", [scope])
+                assert c.execute("select count(*) from agent.hypothesis where id=%s", [theirs]).fetchone()[0] == 0
+                assert c.execute("update agent.hypothesis set status='failed' where id=%s", [theirs]).rowcount == 0
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), c.transaction():
+                c.execute("select set_config('app.match_ids', %s, true)", [scope])
+                c.execute(insert, [new_id(), other])
+        # what nobody works on any more is closed for all matches, by a function that can do nothing else
+        assert c.execute("select agent.close_stale(3600)").fetchone()[0] == 0
+        assert c.execute("select agent.close_stale(0)").fetchone()[0] >= 1
+    with conn(pg, "api_rw") as c:  # the api reads the questions of all matches
+        assert c.execute("select status, error->>'code' from agent.hypothesis where id=%s", [theirs]).fetchone() \
+            == ("failed", "agent_restarted")
+        denied(c, "select agent.close_stale(0)")
+
+
+def test_the_pipeline_cannot_say_which_files_are_deleted(pg):
+    mid = seed_match(pg)
+    with conn(pg, "api_rw") as c:
+        c.execute("select core.delete_match(%s, 'test')", [mid])
+    with conn(pg, "pipeline_rw") as c:
+        for column, value in (("s3_prefixes", "'{matches/}'"), ("match_id", "gen_random_uuid()")):
+            denied(c, f"update core.deletion_outbox set {column}={value} where match_id=%s", [mid])
+        denied(c, "insert into core.deletion_outbox (match_id, s3_prefixes) values (%s, '{matches/}')", [new_id()])
+        assert c.execute("update core.deletion_outbox set attempts=0 where match_id=%s", [mid]).rowcount == 1
+        assert c.execute("select core.lock_match(%s), core.lock_match(%s, true)", [new_id(), new_id()]).fetchone() == (False, False)
 
 
 def test_a_restart_of_the_database_is_not_noticed_by_the_next_request(pg):
