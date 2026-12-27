@@ -1,6 +1,6 @@
 """Postgres backend for the agent tools.
 
-Reads only the ``read.*`` views, connected as ``agent_ro``. The match scope is set per transaction
+Reads only the ``read.*`` views and the number of earlier comparisons, connected as ``agent_ro``. The match scope is set per transaction
 through ``app.match_ids``, so a query that forgets its condition still cannot reach another match. It is a guard against
 mistakes: the role may name any match itself, so whoever has its password can read them all. Each load runs
 with a short statement timeout. Data is fetched once per backend instance and cached, because one
@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import uuid
 from typing import Any
+
+from psycopg.types.json import Jsonb
 
 from af_agent.model import Event, Period
 from af_common.db import Database
@@ -72,6 +74,10 @@ class PgBackend:
         """Read fresh: the scheduler finishes the recalculation while the question is answered."""
         rows = self._q("select pending_recalculation from read.match_context where match_id = %s", [self.match_id])
         return bool(rows) and rows[0]["pending_recalculation"] is True
+
+    def earlier_comparisons(self, args: dict[str, Any]) -> int:
+        """How many different comparisons have been answered about this match, without the one with these ``args``."""
+        return int(self._q("select agent.earlier_comparisons(%s, %s) as n", [self.match_id, Jsonb(args)])[0]["n"])
 
     @property
     def pitch_length_cm(self) -> int:

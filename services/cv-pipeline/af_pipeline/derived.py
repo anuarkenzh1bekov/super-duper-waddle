@@ -8,7 +8,6 @@ from typing import Any
 
 from af_common.db import Database, one, set_scope
 from af_common.jsonlog import log_context
-from af_pipeline.events import hold_match
 from af_sports import event_metrics, get_sport
 
 log = logging.getLogger("af.metrics")
@@ -46,7 +45,12 @@ def refresh_metrics(db: Database, failing: dict[Any, tuple[int, float]] | None =
 
 def _refresh_one(db: Database, run_id) -> bool:
     with db.tx() as conn:
-        hold_match(conn, run_id)
+        # The events below are those of the active run, so it must stay the active one until its metrics are written. Activating
+        # takes the same lock. The run is looked up by a statement of its own, after the lock: a statement that waited for the
+        # lock would still see the run that was active before.
+        conn.execute("select core.lock_match(match_id, true) from perception.run where id=%s", [run_id])
+        if conn.execute("select 1 from perception.active_run where run_id=%s", [run_id]).fetchone() is None:
+            return False  # another run was activated meanwhile; this one stays marked and has its turn when it is shown again
         # the version is read before the events: a correction committed meanwhile leaves the run marked as pending
         row = conn.execute("select f.version, f.match_id, m.sport from perception.metrics_refresh f"
                            " join core.match m on m.id = f.match_id where f.run_id=%s and f.done_version < f.version"

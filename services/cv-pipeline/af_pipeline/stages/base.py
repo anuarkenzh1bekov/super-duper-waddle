@@ -15,7 +15,7 @@ from typing import Any
 
 from af_common.db import Conn, Database
 from af_common.settings import Settings
-from af_contracts import Gate
+from af_contracts import Gate, RejectCode
 from af_pipeline.config import get_path
 from af_pipeline.process import run_child
 from af_pipeline.store import ArtifactStore, is_missing
@@ -46,6 +46,26 @@ def _remove_abandoned_workdirs() -> None:
 
 class PermanentStageError(Exception):
     """Error that a retry cannot fix (broken input data, etc.): the stage fails immediately."""
+
+
+class UnusableVideo(RuntimeError):
+    """The stage could not work with the uploaded file. It is tried again like after any failure, because a connection that
+    breaks off looks the same. When the attempts are over and the last two found the same, the file is the reason: the video is
+    rejected with this code, and the match takes another one. ``ends_at_ms``: where the picture breaks off, if that is it."""
+
+    def __init__(self, message: str, reject_code: RejectCode, ends_at_ms: int | None = None) -> None:
+        super().__init__(message)
+        self.reject_code, self.ends_at_ms = reject_code, ends_at_ms
+
+    def finding(self) -> dict[str, Any]:
+        return {"reject_code": self.reject_code.value, "ends_at_ms": self.ends_at_ms}
+
+    def confirms(self, earlier: dict[str, Any] | None) -> bool:
+        """Whether the attempt before this one, with this ``finding``, saw the same. A connection breaks off anywhere."""
+        if not earlier or earlier.get("reject_code") != self.reject_code.value:
+            return False
+        before = earlier.get("ends_at_ms")
+        return before is None if self.ends_at_ms is None else before is not None and abs(before - self.ends_at_ms) <= 1000
 
 
 class StageTimeout(Exception):

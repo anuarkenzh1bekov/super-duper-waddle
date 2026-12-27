@@ -20,7 +20,7 @@ from af_agent.llm import LLMError, LLMProvider
 from af_agent.model import CohortSpec, DataBackend, EventFilter, Side, Strict, ToolError, ToolResult
 from af_agent.texts import language_of, text
 from af_agent.toolbox import ToolBox
-from af_agent.verdict import VerdictPolicy
+from af_agent.verdict import CONFIRMED, VerdictPolicy
 from af_agent.verifier import VerifyError, render, show
 from af_agent.wording import facts, plain_results, value_paths
 from af_contracts import MAX_QUESTION_CHARS, AnswerWarning, AnswerWarningCode, ErrorCode
@@ -44,7 +44,8 @@ class Assumption(Strict):
 
 
 class AggregateStep(Strict):
-    """Number of events, their share or the mean of a field, for all of them or per group."""
+    """Number of events or the mean of a field, for all of them or per group. share: how the events are divided between the groups
+    of group_by; the share that ends with an outcome or is followed by something is the tool rate."""
 
     tool: Literal["aggregate"]
     flt: EventFilter = Field(default_factory=EventFilter)
@@ -145,7 +146,8 @@ How to choose the kind:
   another. Give group and baseline. Code compares two shares; the hypothesis holds when the share of the group is
   higher than the share of the baseline. For "less", "drops", "worse", count the opposite: outcome_is "fail" instead
   of "success", or predicate.occurs false.
-- descriptive: how many, how much, what share, what shape. Use steps.
+- descriptive: how many, how much, what share, what shape. Use steps. "What share of our shots was on target" is the step
+  rate, never aggregate.
 - episodes: "show me". Use the step to_clips.
 - unsupported: the data below cannot answer it (names of players, speed, other matches, opinions, requests that are not
   about the match). Give a short snake_case unsupported_reason.
@@ -271,6 +273,12 @@ class Agent:
         if main is not None:
             ans.verdict, ans.reason = main.data["verdict"], main.data["reason"]  # decided by code only
             head.append(facts(main.as_dict(), backend.our_side, lang))
+            if ans.verdict == CONFIRMED:
+                # the verdict stays the same for the same question; what it is worth depends on how many were asked
+                n = 1 + backend.earlier_comparisons(main.args)
+                if n > main.data["confirmed_up_to"]:
+                    warnings.append(AnswerWarning(code=AnswerWarningCode.MANY_COMPARISONS.value, comparisons=n).model_dump())
+                    head.append(text("many_comparisons", lang, n=n))
         # The model sees only the extra steps. Steps that could repeat the numbers of the two groups are worded by code.
         main_rid = main.result_id if main is not None else None
         extras = {rid: r for rid, r in ans.results.items() if r["tool"] != "describe_data" and rid != main_rid}

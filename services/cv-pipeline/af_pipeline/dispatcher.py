@@ -205,10 +205,10 @@ class Dispatcher:
             impl = self.impls[stage]
             ops = impl.build_db_ops(run, match, stored_files(self.store, hit["artifact_prefix"])) \
                 if impl.db_outputs else None
-        except Exception as e:  # a file that vanished or is refused is not an outage: the stage is computed again
-            if not is_missing(e) and (outage.is_outage(e) or not isinstance(e, ClientError)):
+        except Exception as e:  # a file that vanished, is refused or makes no sense: the stage is computed again
+            if not is_missing(e) and (outage.is_outage(e) or isinstance(e, INFRASTRUCTURE) and not isinstance(e, ClientError)):
                 raise
-            log.warning("a cached file cannot be read, the stage is computed again: %s", e,
+            log.warning("a cached result cannot be read, the stage is computed again", exc_info=True,
                         extra={"stage": stage, "prefix": hit["artifact_prefix"]})
             return _Replay(hit, usable=False)
         return _Replay(hit, usable=True, ops=ops)
@@ -274,8 +274,10 @@ class Dispatcher:
                     replay = replays.get((stage, hit["id"])) if hit else None
                     if hit and replay is None:
                         to_read.append((stage, hit, run, match))
-                    elif replay and replay.usable:
-                        progressed |= self._reuse(conn, run, rows[stage], key, dep_hashes, replay)
+                        continue
+                    done = self._reuse(conn, run, rows[stage], key, dep_hashes, replay) if replay and replay.usable else None
+                    if done is not None:
+                        progressed |= done
                     else:
                         self._queue(conn, rows[stage], key, dep_hashes, to_enqueue)
             self._stage_now[run_id] = None
@@ -302,7 +304,21 @@ class Dispatcher:
         log.info("run finished")
 
     def _reuse(self, conn: Conn, run: dict, sr: dict, key: str, dep_hashes: dict,
-               replay: _Replay) -> bool:
+               replay: _Replay) -> bool | None:
+        """Whether the stage is done now. None: the rows of the cached result cannot be written again (its files are from a time
+        when they looked different), and nothing was changed: the stage has to be computed."""
+        try:
+            with conn.transaction():  # a savepoint: the other stages of this pass stay
+                return self._replay(conn, run, sr, key, dep_hashes, replay)
+        except Exception as e:  # the infrastructure is waited out as everywhere else
+            if isinstance(e, INFRASTRUCTURE):
+                raise
+            log.warning("a cached result cannot be used, the stage is computed again", exc_info=True,
+                        extra={"stage": sr["stage"], "prefix": replay.hit["artifact_prefix"]})
+            replay.usable = False
+            return None
+
+    def _replay(self, conn: Conn, run: dict, sr: dict, key: str, dep_hashes: dict, replay: _Replay) -> bool:
         hit = replay.hit
         ok = conn.execute(
             "update perception.stage_run set status='succeeded', gate=%s, cache_key=%s, input_hashes=%s,"

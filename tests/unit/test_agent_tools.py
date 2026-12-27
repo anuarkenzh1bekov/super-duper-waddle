@@ -333,3 +333,14 @@ def test_the_window_is_open_at_the_trigger_and_closed_at_its_end():
     assert k(9_000, 16_000) == 0 and k(9_000, 12_000, 16_000) == 1
     # a hit of the wrong team does not hide the right one behind it
     assert box(losses([10_000]) + shots([11_000], side="A") + shots([12_000])).rate(spec("A")).data["k"] == 1
+
+
+@pytest.mark.parametrize("flt, group_by", [
+    ({"types": ["shot"]}, None), ({"team_side": "A"}, "team_side"), ({"types": ["shot"]}, "type_code"), ({"period_no": 1}, "period_no"),
+])
+def test_a_share_of_the_same_events_is_refused(flt, group_by):
+    """It was always 100 %: "what share of our shots was on target" got "100 %" as a computed fact."""
+    with pytest.raises(ToolError) as e:
+        ToolBox(make()).aggregate(EventFilter(**flt), op="share", group_by=group_by)
+    assert e.value.code == "bad_aggregate" and "rate" in e.value.params["hint"]
+    ToolBox(make()).aggregate(EventFilter(**flt), op="count", group_by=group_by)  # counting them is fine

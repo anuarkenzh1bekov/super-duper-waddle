@@ -41,6 +41,7 @@ from af_pipeline.stages.base import (
     StageImpl,
     StageInput,
     StageResult,
+    UnusableVideo,
 )
 from af_pipeline.store import ArtifactStore, attempt_prefix, commit_files, result_files
 
@@ -290,11 +291,16 @@ class StageRunner:
               is_outage: bool = False) -> str:
         d = describe_exception(err)
         info = {"type": d["type"], "message": d["message"][:500], "where": d["where"]}
+        if isinstance(err, UnusableVideo):
+            info["video"] = err.finding()
         count, give_up, pause = _OUTAGE if is_outage else _FAILURE
         found: dict[str, Any] = {}
 
         def write(conn: Conn) -> str:
+            if isinstance(err, UnusableVideo):  # the video may change below: nobody starts a run or an upload meanwhile
+                conn.execute("select core.lock_match(match_id, true) from perception.run where id=%s", [sr["run_id"]])
             lock_run(conn, sr["run_id"])
+            before = conn.execute("select error -> 'video' as video from perception.stage_run where id=%s", [sr["id"]]).fetchone()
             row = conn.execute(
                 f"update perception.stage_run s set {count},"
                 f" status = case when {give_up} then 'failed' else 'pending' end,"
@@ -311,6 +317,9 @@ class StageRunner:
                 return "fenced"
             found.update(row)
             failed = row["status"] == "failed"
+            if failed and before and isinstance(err, UnusableVideo) and err.confirms(before["video"]):
+                rejected = conn.execute("select core.reject_video(%s, %s) as n", [sr["run_id"], err.reject_code.value]).fetchone()
+                found["rejected"] = rejected["n"] if rejected else 0
             emit(conn, sr["run_id"], "stage.failed" if failed else "stage.retry", sr["stage"],
                  {"attempt": attempt, "error": {"type": info["type"], "message": info["message"]}})
             return "failed" if failed else "retry"
@@ -330,6 +339,8 @@ class StageRunner:
             return "retry"
         why = "a retry cannot fix this error" if permanent else "the outage lasts too long" if is_outage else "no attempts left"
         log.error("stage failed for good: %s", why, exc_info=err, extra=fields)
+        if found.get("rejected") and isinstance(err, UnusableVideo):
+            log.warning("the video of the match is rejected (%s), another one can be uploaded", err.reject_code.value)
         return "failed"
 
 

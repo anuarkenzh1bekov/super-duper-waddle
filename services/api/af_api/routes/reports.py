@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from af_api import schemas
 from af_api.errors import ApiError
-from af_api.paging import after_number, page
+from af_api.paging import after_moment, after_number, after_priority, page
 from af_api.repo import matches, periods, reports, runs
 from af_api.routes.matches import get_match_or_404
 from af_api.routing import RepeatingRoute
@@ -36,15 +36,16 @@ def summary(match_id: uuid.UUID, request: Request, p: Principal = Depends(curren
 def events(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
            type_code: str | None = None, team_side: Literal["A", "B"] | None = None,
            period_no: int | None = Query(None, ge=1, le=100), min_confidence: float | None = Query(None, ge=0, le=1),
-           after_t_ms: int = Query(-1, ge=-1, lt=2**63), after_ref: str = "", limit: int = Query(100, ge=1, le=500)):
+           limit: int = Query(100, ge=1, le=500), cursor: str | None = None,
+           after_t_ms: int = Query(-1, ge=-1, lt=2**63, deprecated=True), after_ref: str = Query("", deprecated=True)):
+    after = after_moment(cursor) or (after_t_ms, after_ref)
     with request.app.state.db.tx(p.scope_for(match_id)) as conn:
         get_match_or_404(conn, p, match_id)
         rows = reports.events(conn, match_id, type_code=type_code, team_side=team_side, period_no=period_no,
-                              min_confidence=min_confidence, after=(after_t_ms, after_ref), limit=limit + 1)
-    more = rows[limit:]
-    rows = rows[:limit]
-    return {"items": rows, "next": {"after_t_ms": rows[-1]["t_ms"], "after_ref": rows[-1]["event_ref"]}
-            if more else None}
+                              min_confidence=min_confidence, after=after, limit=limit + 1)
+    answer = page(rows, limit, "t_ms", "event_ref")
+    last = rows[limit - 1] if answer["next_cursor"] else None
+    return {**answer, "next": {"after_t_ms": last["t_ms"], "after_ref": last["event_ref"]} if last else None}
 
 
 @router.get("/metrics", response_model=schemas.MetricList)
@@ -58,10 +59,13 @@ def metrics(match_id: uuid.UUID, request: Request, p: Principal = Depends(curren
 
 @router.get("/clips", response_model=schemas.ClipList)
 def clips(match_id: uuid.UUID, request: Request, p: Principal = Depends(current_principal),
-          kind: Literal["event", "review_moment"] | None = None, limit: int = Query(100, ge=1, le=500)):
+          kind: Literal["event", "review_moment"] | None = None, limit: int = Query(100, ge=1, le=500),
+          cursor: str | None = None):
+    after = after_priority(cursor)
     with request.app.state.db.tx(p.scope_for(match_id)) as conn:
         get_match_or_404(conn, p, match_id)
-        return {"items": reports.clips(conn, match_id, kind=kind, limit=limit)}
+        rows = reports.clips(conn, match_id, kind=kind, after=after, limit=limit + 1)
+    return page(rows, limit, "priority", "clip_id")
 
 
 @router.get("/tracks", response_model=schemas.TrackList)

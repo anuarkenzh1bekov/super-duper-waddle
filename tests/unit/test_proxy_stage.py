@@ -12,15 +12,14 @@ import pytest
 
 from af_common.hashing import canonical_json
 from af_common.settings import Settings
-from af_contracts import STAGES
-from af_pipeline import validate
-from af_pipeline.process import ProcessFailed
+from af_contracts import STAGES, Gate, RejectCode, WarningCode
+from af_pipeline import process, validate
 from af_pipeline.runtime import real_stages
 from af_pipeline.stages import registry
-from af_pipeline.stages.base import Fenced, PermanentStageError, StageContext, StageInput
+from af_pipeline.stages.base import Fenced, PermanentStageError, StageContext, StageInput, UnusableVideo
 from af_pipeline.stages.proxy import FfmpegProxy, command
 from af_pipeline.store import LocalStore
-from af_pipeline.validate import FfprobeProber
+from af_pipeline.validate import FfprobeProber, ProbeStopped, ProbeUnavailable, Unreadable, decide
 
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
 
@@ -42,13 +41,18 @@ def test_another_video_with_the_same_length_and_size_is_another_input():
 
 @pytest.fixture(scope="module")
 def site(tmp_path_factory):
-    """A small file server that understands Range, like the storage. ``cut`` files break off in the middle."""
+    """A small file server that understands Range, like the storage."""
     root = tmp_path_factory.mktemp("site")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             data = (root / self.path.strip("/").split("?")[0]).read_bytes()
             start = int((self.headers.get("Range") or "bytes=0-")[6:].split("-")[0])
+            if start >= len(data):
+                self.send_response(416)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(206)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
@@ -125,16 +129,17 @@ def test_sound_that_is_longer_than_the_picture_is_not_a_broken_file(tmp_path, si
 def test_a_source_that_breaks_off_is_a_failure_and_not_a_short_video(tmp_path, site):
     make(site.root / "short.mp4", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-t", "3", "-c:v", "libx264",
          "-preset", "ultrafast")
-    with pytest.raises(RuntimeError, match="ends at"):
+    with pytest.raises(UnusableVideo, match="ends at") as e:
         FfmpegProxy(site.url).execute(context(tmp_path, "short.mp4", duration_ms=60_000, fps=25.0))
+    assert e.value.reject_code == RejectCode.INCOMPLETE
 
 
 @needs_ffmpeg
 def test_a_playlist_is_refused_and_the_signed_address_is_not_in_the_error(tmp_path, site):
     (site.root / "list.mp4").write_text("#EXTM3U\n#EXTINF:5,\nhttp://127.0.0.1:9/internal\n#EXT-X-ENDLIST\n")
-    with pytest.raises(ProcessFailed) as e:
+    with pytest.raises(UnusableVideo) as e:
         FfmpegProxy(site.url).execute(context(tmp_path, "list.mp4", duration_ms=5000, fps=25.0))
-    assert "s3cr3t" not in str(e.value)
+    assert "s3cr3t" not in str(e.value) and e.value.reject_code == RejectCode.UNREADABLE
 
 
 @needs_ffmpeg
@@ -184,8 +189,144 @@ def test_a_cover_picture_is_not_the_match(monkeypatch):
                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "25/1",
                 "r_frame_rate": "25/1", "duration": "60.0", "disposition": {"attached_pic": 0}}]
     answer = json.dumps({"streams": streams, "format": {"duration": "60.0"}})
-    monkeypatch.setattr(validate, "run_child", lambda cmd, *, check, on_line: [on_line(x) for x in answer.splitlines()])
+    monkeypatch.setattr(validate, "run_child", lambda cmd, *, check, on_line: on_line(
+        "59.96,59.96" if "-read_intervals" in cmd else answer))
     s3 = SimpleNamespace(head=lambda key: {"size": 1}, presign_get=lambda key, ttl: "http://store/v")
     assert FfprobeProber(s3).probe({"s3_key": "v"})["height"] == 1080
     cmd = command("http://store/v", Path("out.mp4"), 25.0)
     assert cmd[cmd.index("-map") + 1] == "0:V:0"  # V: without cover images
+
+
+# ------------------------------------------------------------------ the end of the video (see FfprobeProber)
+SMALL = Settings(min_video_height_warn=480)  # these files are small to be made quickly
+FORMATS = {"front.mp4": ["-movflags", "+faststart"], "back.mp4": [], "ok.mkv": [], "ok.ts": [], "ok.avi": []}
+
+
+@pytest.fixture(scope="module")
+def match_files(site):
+    """Two minutes of picture in every container that is accepted, one key picture in two seconds."""
+    make(site.root / "back.mp4", "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=25", "-t", "120", "-c:v", "libx264",
+         "-preset", "ultrafast", "-g", "50", "-pix_fmt", "yuv420p")
+    for name, args in FORMATS.items():
+        if name != "back.mp4":
+            make(site.root / name, "-i", str(site.root / "back.mp4"), "-c", "copy", *args)
+    return site
+
+
+def prober(site, **kw):
+    return FfprobeProber(SimpleNamespace(head=lambda key: {"size": 1}, presign_get=site.url), **kw)
+
+
+def cut(site, name, share):
+    data = (site.root / name).read_bytes()
+    out = f"cut{int(share * 100)}-{name}"
+    (site.root / out).write_bytes(data[: int(len(data) * share)])
+    return out
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", FORMATS)
+def test_the_end_of_a_whole_video_is_found_in_every_container(match_files, name):
+    found = prober(match_files).probe({"s3_key": name})
+    assert abs(found["duration_ms"] - 120_000) < 300 and abs(found["end_ms"] - 119_960) < 300, found
+    ok, reject, warnings = decide(found, 1000, SMALL)
+    assert ok and reject is None and WarningCode.ENDS_EARLY not in [w["code"] for w in warnings]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("share", [0.02, 0.5, 0.9])
+@pytest.mark.parametrize("name", ["front.mp4", "ok.mkv"])
+def test_a_copy_that_broke_off_is_not_a_whole_match(match_files, name, share):
+    """The header of both still promises two minutes. Before, the video was accepted and every run of it failed."""
+    found = prober(match_files).probe({"s3_key": cut(match_files, name, share)})
+    assert abs(found["duration_ms"] - 120_000) < 300
+    assert decide(found, 1000, SMALL)[:2] == (False, RejectCode.INCOMPLETE)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("pattern", ["1", "85"])
+@pytest.mark.parametrize("name", FORMATS)
+def test_the_end_does_not_depend_on_what_was_in_the_memory_before(match_files, monkeypatch, name, pattern):
+    """ffprobe 7.1 uses memory it has not set when an interval has no end. glibc fills new memory with this pattern, and then it
+    found nothing at the end of any whole video: a good match would have been rejected, from time to time."""
+    monkeypatch.setenv("MALLOC_PERTURB_", pattern)
+    monkeypatch.setattr(process, "INHERITED", (*process.INHERITED, "MALLOC_PERTURB_"))
+    assert abs(prober(match_files).probe({"s3_key": name})["end_ms"] - 119_960) < 300
+
+
+@needs_ffmpeg
+def test_two_attempts_find_the_same_end_of_a_copy_that_broke_off(tmp_path, match_files):
+    name, seen = cut(match_files, "front.mp4", 0.5), []
+    for i in range(2):
+        with pytest.raises(UnusableVideo) as e:
+            FfmpegProxy(match_files.url).execute(context(tmp_path / str(i), name, duration_ms=120_000, fps=25.0))
+        seen.append(e.value)
+    assert seen[1].confirms(seen[0].finding()) and 30_000 < seen[0].ends_at_ms < 90_000
+
+
+def test_only_the_same_finding_twice_speaks_against_the_file():
+    def end(ms):
+        return UnusableVideo("", RejectCode.INCOMPLETE, ms)
+
+    unreadable = UnusableVideo("", RejectCode.UNREADABLE)
+    assert end(5000).confirms(end(5400).finding()) and unreadable.confirms(unreadable.finding())
+    assert not end(5000).confirms(end(9000).finding()) and not end(5000).confirms(unreadable.finding())
+    assert not unreadable.confirms(end(5000).finding()) and not unreadable.confirms(None)
+
+
+@pytest.mark.parametrize("message, code, file", [
+    ("[in#0 @ 0x5] Error opening input: Invalid data found when processing input", 183, True), ("", -9, False),
+    ("[tls @ 0x5] unexpected eof while reading", 1, False), ("Cannot allocate memory", 1, False),
+    ("out.mp4: No space left on device", 1, False), ("Server returned 403 Forbidden (access denied)", 1, False),
+])
+def test_only_an_error_about_the_data_blames_the_file(message, code, file):
+    assert validate.blames_the_file(process.ProcessFailed(message, code)) is file
+
+
+@needs_ffmpeg
+def test_a_copy_without_its_index_cannot_be_read(match_files):
+    with pytest.raises(Unreadable):
+        prober(match_files).probe({"s3_key": cut(match_files, "back.mp4", 0.9)})
+
+
+@needs_ffmpeg
+def test_an_end_that_is_not_reached_in_time_is_left_to_the_next_stage(match_files, monkeypatch):
+    real = FfprobeProber._ffprobe
+
+    def slow(self, url, *args, **kw):
+        if "-read_intervals" in args:
+            raise ProbeStopped("ffprobe did not finish in 60 s")
+        return real(self, url, *args, **kw)
+
+    monkeypatch.setattr(FfprobeProber, "_ffprobe", slow)
+    found = prober(match_files).probe({"s3_key": "front.mp4"})
+    assert found["end_ms"] is None and decide(found, 1000, SMALL)[0]
+
+
+@pytest.mark.parametrize("ends, outcome", [([119_000], 119_000), ([40_000, 40_000], 40_000), ([40_000, 119_000], 119_000),
+                                           ([40_000, 60_000], "again"), ([0, 0], 0), ([None], None)])
+def test_an_early_end_counts_only_when_it_is_seen_twice(monkeypatch, ends, outcome):
+    """ffprobe calls a connection that breaks off the end of the file and reports success."""
+    left = list(ends)
+    monkeypatch.setattr(FfprobeProber, "_last_picture_ms", lambda self, *a: left.pop(0))
+    p = prober(SimpleNamespace(url=None))
+    if outcome == "again":
+        with pytest.raises(ProbeUnavailable):
+            p._end_ms("k", "http://store/k", 120_000, 0.0)
+    else:
+        assert p._end_ms("k", "http://store/k", 120_000, 0.0) == outcome
+    assert left == []
+
+
+@needs_ffmpeg
+def test_a_video_that_loses_its_last_seconds_gets_its_real_length(tmp_path, match_files, monkeypatch):
+    """Here the check of the upload did not see the end, so the stage finds it."""
+    monkeypatch.setattr("af_pipeline.stages.proxy.missing_ms_allowed", lambda expected: 40_000)
+    monkeypatch.setattr("af_pipeline.stages.proxy.command", lambda src, out, fps: [
+        *command(src, out, fps)[:-1], "-t", "100", command(src, out, fps)[-1]])
+    result = FfmpegProxy(match_files.url).execute(context(tmp_path, "front.mp4", duration_ms=120_000, fps=25.0))
+    timebase = json.loads(result.files["timebase.json"])
+    assert abs(timebase["duration_ms"] - 100_000) < 200 and timebase["n_frames"] == timebase["duration_ms"] // 100
+    (warning,) = result.warnings
+    assert warning["code"] == WarningCode.ENDS_EARLY and abs(warning["params"]["missing_ms"] - 20_000) < 200
+    assert result.gate == Gate.WARNING

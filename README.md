@@ -19,7 +19,7 @@ docker compose up --build -d
 ```
 After an update of the project run `python scripts/make_env.py --add-missing` first: it adds new settings to `.env`.
 
-The api is at `http://localhost/v1` (documentation: `http://localhost/v1/docs`). Only Caddy is reachable from outside,
+The api is at `http://localhost/v1` (documentation: `http://localhost/v1/docs`, switched off with `AF_API_DOCS=false`). Only Caddy is reachable from outside,
 and by default only from this computer; the addresses for a server are explained in `.env.example`.
 
 Check the whole path (upload, processing, report, media, link, correction, question, consent, deletion) on the running stack:

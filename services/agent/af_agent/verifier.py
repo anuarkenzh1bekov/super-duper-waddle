@@ -60,6 +60,16 @@ NAMED = re.compile(
     r"|(?:^|[^\w\s])\s*(?i:team|side)\s+(a)\b"
     r"|\b(?i:and|but|for|by|of|from|to|with|against|than|while|when)\s+(?i:team)\s+(a)\b")
 
+# Words that bring the other team into a sentence without being enough to say whose number it is: "their" may stand for the
+# passes, "the visitors" may be us. They only allow a number of the other team next to one of the team that is named.
+ALSO_THE_OTHER = _words(r"them|its|visitors?|guests?|hosts|(?:other|away|home|second)\s+(?:side|team)",
+                        r"их|им|ими|них|гост(?:и|ей|ям|ями)|хозя(?:ева|ев|евам|евами)|(?:друг|втор)(?:ая|ой|ую)\s+команд\w*",
+                        r"олар\w*|қонақ\w*|(?:басқа|екінші)\s+команда\w*")
+BOTH_TEAMS = re.compile(r"\b[ABАВ]\s*(?:,|/|&|and|or|и|или|және|мен)\s*[ABАВ]\b")
+# A number about both teams is not "ours", unless the sentence says what it counts.
+WHOLE_MATCH = _words(r"match|game|total|overall|altogether|both|teams|all", r"матч\w*|игр\w*|всего|итого|общ\w*|об[ае]|обе(?:их|им|ими)|команды|вместе",
+                     r"матч\w*|ойын\w*|барлығы|жалпы|екі\s+команда\w*|командалар\w*")
+
 _LATIN = str.maketrans("АВ", "AB")
 
 # Football phrases that contain "half" or "third" without a quantity. They are removed before the fraction words are
@@ -207,22 +217,36 @@ def _side_of(result: Mapping[str, Any], path: str) -> str | None:
     return _other(side) if args.get("side") == "opponent" else side
 
 
+def _counts_both(result: Mapping[str, Any]) -> bool:
+    """A count of the events of the whole match: it was asked for without a team."""
+    args = result.get("args") or {}
+    if args.get("group_by") == "team_side" or "flt" not in args:
+        return False
+    return result.get("tool") == "aggregate" and not args["flt"].get("team_side")
+
+
 def _check_teams(template: str, results: Mapping[str, Mapping[str, Any]], our_side: str | None) -> None:
-    """In a sentence that names one team only, all numbers must be of this team."""
+    """In a sentence that names one team only, all numbers must be of this team: one right number does not excuse another, and
+    the number of the whole match is not the number of a team."""
     refs = PLACEHOLDER.findall(template)
     marked = PLACEHOLDER.sub("\x00", template)
     i = 0
     for sentence in SENTENCE_END.split(marked):
         n = sentence.count("\x00")
-        subjects = {_side_of(results[rid], path) for rid, path in refs[i:i + n]} - {None}
+        here = refs[i:i + n]
+        subjects = {_side_of(results[rid], path) for rid, path in here} - {None}
+        whole = any(_counts_both(results[rid]) for rid, _ in here)
         i += n
         named = {m[m.lastindex or 0].upper().translate(_LATIN) for m in NAMED.finditer(sentence)}
         if our_side and OURS.search(sentence):
             named.add(our_side)
         if our_side and OPPONENT.search(sentence):
             named.add(_other(our_side))
-        if len(named) == 1 and subjects and not subjects & named:
-            raise VerifyError("wrong_team", f"the sentence is about team {named.pop()}, the numbers are not")
+        if len(named) != 1:
+            continue
+        other_too = subjects & named and any(p.search(sentence) for p in (ALSO_THE_OTHER, BOTH_TEAMS, OPPONENT))
+        if not subjects <= named and not other_too or whole and not WHOLE_MATCH.search(sentence):
+            raise VerifyError("wrong_team", f"the sentence is about team {named.pop()}, not all of its numbers are")
 
 
 def _contrast(template: str) -> str | None:

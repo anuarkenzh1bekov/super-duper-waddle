@@ -11,7 +11,16 @@ from collections import defaultdict
 from typing import Any
 
 from af_agent.model import CohortSpec, DataBackend, Event, EventFilter, ToolError, ToolResult
-from af_agent.verdict import Arm, VerdictPolicy, add_quality_caveat, arm_of, decide_arms, with_sensitivity
+from af_agent.verdict import (
+    CONFIRMED,
+    Arm,
+    VerdictPolicy,
+    add_quality_caveat,
+    arm_of,
+    decide_arms,
+    most_comparisons,
+    with_sensitivity,
+)
 from af_agent.verifier import result_id
 from af_sports import get_sport
 
@@ -27,6 +36,15 @@ STATE_UNITS = {"centroid_x_cm": "cm", "centroid_y_cm": "cm", "def_line_cm": "cm"
 
 def _args(m: Any) -> dict[str, Any]:
     return m.model_dump(exclude_none=True)
+
+
+def share_of_itself(flt: EventFilter, group_by: str | None) -> str | None:
+    """Why this share would always be 100 %: the share of a group is counted among the events of the filter, so without groups,
+    or with a filter that leaves only one of them, the events are divided by themselves."""
+    one_group = {"team_side": flt.team_side is not None, "period_no": flt.period_no is not None,
+                 "type_code": len(set(flt.types or [])) == 1, None: True}.get(group_by, False)
+    return ("a share needs group_by and a filter that leaves more than one group; for the share of events that end with an"
+            " outcome or are followed by something use the tool rate" if one_group else None)
 
 
 class ToolBox:
@@ -151,6 +169,8 @@ class ToolBox:
         if op not in ("count", "share", "mean") or group_by not in (None, "type_code", "team_side", "period_no"):
             raise ToolError("bad_aggregate", {"ops": ["count", "share", "mean"],
                                               "group_by": ["type_code", "team_side", "period_no"]})
+        if op == "share" and (why := share_of_itself(flt, group_by)):
+            raise ToolError("bad_aggregate", {"hint": why})
         sel = self._select(flt)
         if op == "mean" and field not in FIELD_UNITS:
             raise ToolError("bad_aggregate", {"field": field, "known": sorted(FIELD_UNITS)})
@@ -313,16 +333,13 @@ class ToolBox:
             warnings.append("mixed_clusters_excluded")
         v = decide_arms(arm_a, arm_b, self.policy, min_effect_pp=min_effect_pp)
         events = a["triggers"] + b["triggers"]
+        arms = [(arm_a, arm_b)]
         if a["n"] >= 1 and b["n"] >= 1:
             confident = [e for e in self._events if e.confidence >= LOW_CONF]
             a2, b2 = self._counted(group, confident), self._counted(baseline, confident)
-            v2 = decide_arms(
-                self._arm(a2, cluster_of, mixed)[0],
-                self._arm(b2, cluster_of, mixed)[0],
-                self.policy,
-                min_effect_pp=min_effect_pp,
-            )
-            v = with_sensitivity(v, v2)
+            arms.append((self._arm(a2, cluster_of, mixed)[0], self._arm(b2, cluster_of, mixed)[0]))
+            v = with_sensitivity(v, decide_arms(*arms[1], self.policy, min_effect_pp=min_effect_pp))
+        up_to = most_comparisons(arms) if v.label == CONFIRMED else None
         quality = self._quality(events)
         v = add_quality_caveat(v, quality["low_conf_share"], self.policy)
         if a["censored"] or b["censored"]:
@@ -337,6 +354,7 @@ class ToolBox:
             "reason": v.reason,
             "caveats": list(v.caveats),
             "min_effect_pp": min_effect_pp,
+            "confirmed_up_to": up_to,  # see most_comparisons
             "policy_version": v.policy_version,
         }
         args = {"group": _args(group), "baseline": _args(baseline)}

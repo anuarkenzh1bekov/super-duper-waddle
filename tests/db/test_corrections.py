@@ -333,3 +333,90 @@ def test_a_correction_waits_for_an_activation_and_lands_on_the_new_run(env, pg):
     with env.app.state.db.tx() as conn:
         run_of = conn.execute("select run_id from core.correction where id=%s", [r.json()["id"]]).fetchone()["run_id"]
     assert str(run_of) == rid2
+
+
+def second_run(env, mid):
+    r2 = str(new_run(env.eng, mid))
+    assert drive(env.eng, r2) == "succeeded"
+    return r2
+
+
+def test_a_deleted_event_does_not_replace_the_one_the_coach_added(env):
+    """The coach deletes an event and adds the right one a second later. Before, the next run took the event it had found again,
+    and that was deleted there too, for the one that was added: both were gone."""
+    mid, _ = ready_match(env)
+    ev = next(e for e in events_of(env, mid) if e["team_side"] and e["type_code"] == "pass" and e["t_ms"] > 5000)
+    add_correction(env, mid, action="delete", target_id=eid(ev))
+    add_correction(env, mid, action="add", payload={"type_code": "pass", "t_ms": ev["t_ms"] + 1000, "team_side": ev["team_side"]})
+    before = [(e["type_code"], e["t_ms"], e["team_side"]) for e in events_of(env, mid)]
+    r2 = second_run(env, mid)
+    assert env.client.post(f"/v1/runs/{r2}/activate").json()["corrections"] == {"applied": 2, "unmatched": 0}
+    assert [(e["type_code"], e["t_ms"], e["team_side"]) for e in events_of(env, mid)] == before
+
+
+def test_an_added_event_is_compared_with_the_events_as_they_are_corrected(env):
+    mid, _ = ready_match(env)
+    ev = next(e for e in events_of(env, mid) if e["team_side"] and e["type_code"] != "shot" and e["t_ms"] > 5000)
+    add_correction(env, mid, action="edit", target_id=eid(ev), payload={"type_code": "shot", "attrs": {}})
+    add_correction(env, mid, action="add", payload={"type_code": "shot", "t_ms": ev["t_ms"] + 500, "team_side": ev["team_side"]})
+    r2 = second_run(env, mid)
+    # the edited event is a shot at this moment in the new run as well, so a second one would count it twice
+    assert env.client.post(f"/v1/runs/{r2}/activate").json()["corrections"] == {"applied": 1, "unmatched": 1}
+    item = env.client.get(f"/v1/matches/{mid}/corrections", params={"status": "unmatched"}).json()["items"][0]
+    assert (item["action"], item["match_reason"]) == ("add", "already_detected")
+
+
+def test_metrics_are_not_written_to_a_run_that_is_no_longer_active(env, monkeypatch):
+    """Before, a run activated between the list of the runs and the work on one of them put its events into the metrics of the
+    other, and those were marked as done."""
+    from af_pipeline import derived
+
+    mid, r1 = ready_match(env)
+    refresh_metrics(env.eng.db, limit=1000)
+    add_correction(env, mid, action="delete", target_id=eid(events_of(env, mid)[0]))
+    r2 = second_run(env, mid)
+
+    def stored(run):
+        with psycopg.connect(env.pg(), autocommit=True) as c:
+            return (c.execute("select name, team_side, value, n_samples from perception.metric where run_id=%s order by id", [run]).fetchall(),
+                    c.execute("select version - done_version from perception.metrics_refresh where run_id=%s", [run]).fetchone()[0])
+
+    before, real = stored(r1), derived._refresh_one
+    assert before[1] > 0
+
+    def activated_meanwhile(db, run_id):
+        env.client.post(f"/v1/runs/{r2}/activate")
+        return real(db, run_id)
+
+    with monkeypatch.context() as m:
+        m.setattr(derived, "_refresh_one", activated_meanwhile)
+        assert refresh_metrics(env.eng.db) == 0
+    assert stored(r1) == before  # untouched, and still marked
+    env.client.post(f"/v1/runs/{r1}/activate")
+    refresh_metrics(env.eng.db, limit=1000)
+    assert stored(r1)[1] == 0
+
+
+def test_a_correction_that_comes_during_the_recalculation_is_not_lost(env, monkeypatch):
+    import threading
+    import time
+
+    from af_pipeline import derived
+
+    mid, _ = ready_match(env)
+    evs, real, late = events_of(env, mid), derived.event_metrics, []
+    refresh_metrics(env.eng.db, limit=1000)
+    add_correction(env, mid, action="delete", target_id=eid(evs[0]))
+
+    def slow(sport, events):
+        late.append(threading.Thread(target=add_correction, args=(env, mid), kwargs={"action": "delete", "target_id": eid(evs[1])}))
+        late[0].start()
+        time.sleep(0.3)
+        return real(sport, events)
+
+    with monkeypatch.context() as m:
+        m.setattr(derived, "event_metrics", slow)
+        assert refresh_metrics(env.eng.db) == 1
+    late[0].join()
+    assert pass_accuracy(env, mid, "A")[1] is True
+    assert refresh_metrics(env.eng.db) == 1 and pass_accuracy(env, mid, "A")[1] is False

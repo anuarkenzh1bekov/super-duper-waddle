@@ -6,7 +6,11 @@ the match has a ready video and not too many active runs, and creates the stage 
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import uuid
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -25,6 +29,24 @@ GATE_ERRORS = {
     "AF005": "validation_error",
     "AF006": "consent_required",
 }
+
+
+# the code that decides what a run computes
+SOURCES = ("af_common", "af_contracts", "af_sports", "af_pipeline")
+
+
+@cache
+def source_version() -> str:
+    """The name of the code that computes a run: a hash of its source files. It changes with every change of the code, so a run
+    says what made it although nobody remembered to raise a number. The api and the workers are one image and agree."""
+    h = hashlib.sha256()
+    for package in SOURCES:
+        spec = importlib.util.find_spec(package)
+        for root in (spec.submodule_search_locations or []) if spec else []:
+            for path in sorted(Path(root).rglob("*.py")):
+                h.update(f"{package}/{path.relative_to(root).as_posix()}\0".encode())
+                h.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return "src-" + h.hexdigest()[:12]
 
 
 def gate_error_code(exc: BaseException) -> str | None:
@@ -71,7 +93,7 @@ def create_run(
             [queue_of(s).value for s in STAGES],
             parent_run_id,
             plugin_version,
-            pipeline_version,
+            pipeline_version or source_version(),
             max_active,
         ],
     )

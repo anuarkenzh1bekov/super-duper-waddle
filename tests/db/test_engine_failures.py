@@ -10,9 +10,10 @@ import pytest
 from botocore.exceptions import EndpointConnectionError
 
 from af_common.db import connect
+from af_contracts import RejectCode
 from af_pipeline import scheduler
 from af_pipeline.outbox import process_outbox
-from af_pipeline.stages.base import StageResult
+from af_pipeline.stages.base import StageResult, UnusableVideo
 from af_pipeline.validate import MockProber, ProbeStopped, ProbeUnavailable, validate_asset
 from tests.helpers import drive, make_engine, new_run, run_status, seed_match, stage_run_id, stage_statuses, sweep
 
@@ -821,3 +822,109 @@ def test_the_age_of_the_oldest_active_run_is_a_metric(pg, make):
     assert drive(eng, rid) == "succeeded"
     metrics.refresh_gauges(eng.db)
     assert metrics.OLDEST_RUN._value.get() < 13 * 3600 - 60
+
+
+# ------------------------------------------------------------------ a video that is of no use
+def cut_off(ctx):
+    raise UnusableVideo("the video ends at 3000 ms instead of 600000 ms", RejectCode.INCOMPLETE, 3000)
+
+
+def video_of(eng, mid):
+    return rows(eng, "select status, reject_code from core.video_asset where match_id=%s", mid)[0]
+
+
+def test_a_video_that_no_attempt_can_use_is_rejected(pg, make, monkeypatch, caplog):
+    """Before, it stayed "ready": every run failed, and the match took no other video."""
+    eng = make()
+    mid = seed_match(pg)
+    rid = new_run(eng, mid)
+    advance_to(eng, rid, "proxy")
+    monkeypatch.setattr(eng.runner.impls["proxy"], "execute", cut_off)
+    sr, seen = stage_run_id(eng, rid, "proxy"), []
+    for _ in range(3):
+        eng.runner.run_stage(sr)
+        seen.append(video_of(eng, mid)["status"])
+        eng.disp.tick()
+    assert seen == ["ready", "ready", "rejected"]  # a connection that breaks off looks the same, so it is tried again first
+    assert video_of(eng, mid)["reject_code"] == "incomplete_file" and run_status(eng, rid) == "failed"
+    assert any("another one can be uploaded" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("earlier", [
+    RuntimeError("something else"), UnusableVideo("", RejectCode.INCOMPLETE, 90_000), UnusableVideo("", RejectCode.UNREADABLE)])
+def test_a_video_is_not_rejected_for_what_one_attempt_saw(pg, make, monkeypatch, earlier):
+    """A connection that breaks off looks like the end of the file, and it breaks off in a different place every time."""
+    eng = make()
+    mid = seed_match(pg)
+    rid = new_run(eng, mid)
+    attempts = [earlier, earlier, UnusableVideo("", RejectCode.INCOMPLETE, 3000)]
+
+    def execute(ctx):
+        raise attempts.pop(0)
+
+    monkeypatch.setattr(eng.runner.impls["proxy"], "execute", execute)
+    assert drive(eng, rid) == "failed" and attempts == []
+    assert video_of(eng, mid) == {"status": "ready", "reject_code": None}
+
+
+def test_a_video_that_was_processed_before_is_not_rejected(pg, make, monkeypatch):
+    eng = make()
+    mid = seed_match(pg)
+    assert drive(eng, new_run(eng, mid)) == "succeeded"
+    rid = new_run(eng, mid, analysis_fps=5)  # another setting: nothing of proxy comes from the cache
+    monkeypatch.setattr(eng.runner.impls["proxy"], "execute", cut_off)
+    assert drive(eng, rid) == "failed"
+    assert video_of(eng, mid) == {"status": "ready", "reject_code": None}
+
+
+def test_an_ordinary_failure_does_not_touch_the_video(pg, make):
+    eng = make()
+    mid = seed_match(pg)
+    assert drive(eng, new_run(eng, mid, mock={"fail": {"stage": "proxy", "times": 100}})) == "failed"
+    assert video_of(eng, mid) == {"status": "ready", "reject_code": None}
+
+
+# ------------------------------------------------------------------ a cached result that makes no sense
+def test_a_cached_file_that_makes_no_sense_is_computed_again(pg, make):
+    """Before, it was taken for an outage: the run waited half an hour and failed, and so did every later one."""
+    eng = make()
+    mid = seed_match(pg)
+    r1 = new_run(eng, mid)
+    assert drive(eng, r1) == "succeeded"
+    prefix = rows(eng, "select artifact_prefix from perception.stage_run where run_id=%s and stage='calibrate'", r1)[0]["artifact_prefix"]
+    broken = [k for k in eng.store.list(prefix) if k.endswith(".json") and not k.endswith("manifest.json")]
+    for k in broken:
+        (eng.store.root / k).write_bytes(b"{ not json")
+    r2 = new_run(eng, mid)
+    assert broken and drive(eng, r2, max_rounds=30) == "succeeded"
+    r3 = new_run(eng, mid)
+    assert drive(eng, r3, max_rounds=30) == "succeeded"
+    reused = {str(r["id"]): r["reused_from"] for r in rows(
+        eng, "select run_id as id, reused_from from perception.stage_run where stage='calibrate' and run_id = any(%s)", [r2, r3])}
+    assert reused[str(r2)] is None and reused[str(r3)] is not None  # the good result is the one that is found from now on
+
+
+def test_rows_of_a_cached_result_that_cannot_be_written_are_undone(pg, make, monkeypatch):
+    """The files are read, but the format has changed: the error comes while the rows are written."""
+    eng = make()
+    mid = seed_match(pg)
+    assert drive(eng, new_run(eng, mid)) == "succeeded"
+    impl, calls = eng.disp.impls["events"], []
+    real = impl.build_db_ops
+
+    def old_format(run, match, files):
+        ops = real(run, match, files)
+
+        def write(conn):
+            ops(conn)
+            calls.append(run["id"])
+            if len(calls) == 1:
+                raise KeyError("a field that did not exist when this was cached")
+        return write
+
+    monkeypatch.setattr(impl, "build_db_ops", old_format)
+    r2 = new_run(eng, mid)
+    assert drive(eng, r2, max_rounds=30) == "succeeded" and calls == [r2, r2]
+    n = {r["run_id"]: r["n"] for r in rows(
+        eng, "select run_id, count(*) as n from perception.event where match_id=%s group by run_id", mid)}
+    assert len(n) == 2 and len(set(n.values())) == 1  # the rows of the first try were undone

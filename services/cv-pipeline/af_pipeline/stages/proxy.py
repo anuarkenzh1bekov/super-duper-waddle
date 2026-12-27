@@ -13,9 +13,10 @@ from typing import Any
 
 from af_common.db import Conn
 from af_common.hashing import canonical_json
+from af_contracts import Gate, RejectCode, WarningCode
 from af_pipeline.process import ProcessFailed
-from af_pipeline.stages.base import PermanentStageError, StageContext, StageImpl, StageResult
-from af_pipeline.validate import SAFE_INPUT
+from af_pipeline.stages.base import PermanentStageError, StageContext, StageImpl, StageResult, UnusableVideo
+from af_pipeline.validate import ENDS_EARLY_MS, SAFE_INPUT, blames_the_file, missing_ms_allowed
 
 HEIGHT = 720
 MAX_FPS = 30
@@ -66,16 +67,24 @@ class FfmpegProxy(StageImpl):
         ttl = int(ctx.settings.stage_timeout(self.name)) + 60
         try:
             ctx.run_process(command(self.source_url(asset["s3_key"], ttl), out, float(asset.get("fps") or 0)), on_line=on_line)
-        except ProcessFailed:
+        except ProcessFailed as e:
             self._ask_storage(ctx, asset["s3_key"])
+            if blames_the_file(e):
+                raise UnusableVideo(str(e), RejectCode.UNREADABLE) from e
             raise
-        if done < expected - max(5_000, expected // 50):
+        missing = expected - done
+        if missing > missing_ms_allowed(expected):
             # ffmpeg takes a broken connection for the end of the file and reports success
             self._ask_storage(ctx, asset["s3_key"])
-            raise RuntimeError(f"the video ends at {done} ms instead of {expected} ms")
+            raise UnusableVideo(f"the video ends at {done} ms instead of {expected} ms", RejectCode.INCOMPLETE, done)
+        length, warnings = expected, []
+        if missing > ENDS_EARLY_MS:  # the check of the upload did not get as far as the end of this file
+            length = done
+            warnings.append({"code": WarningCode.ENDS_EARLY.value, "params": {"missing_ms": missing}})
         fps = int(ctx.cfg("analysis_fps"))
-        timebase = {"analysis_fps": fps, "duration_ms": expected, "n_frames": expected * fps // 1000, "cfr": True}
-        return StageResult(files={"timebase.json": canonical_json(timebase), "proxy.mp4": out})
+        timebase = {"analysis_fps": fps, "duration_ms": length, "n_frames": length * fps // 1000, "cfr": True}
+        return StageResult(files={"timebase.json": canonical_json(timebase), "proxy.mp4": out}, warnings=warnings,
+                           gate=Gate.WARNING if warnings else Gate.OK)
 
     @staticmethod
     def _ask_storage(ctx: StageContext, key: str) -> None:

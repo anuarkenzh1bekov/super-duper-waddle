@@ -12,8 +12,8 @@ from af_agent.store import PgStore
 from af_common.db import Database
 from af_common.tokens import hash_token
 from af_pipeline.validate import MockProber, validate_asset
-from tests.api_env import anon, consent, new_match, upload_video
-from tests.helpers import drive, seed_match
+from tests.api_env import anon, consent, new_match, ready_match, upload_video
+from tests.helpers import drive, new_run, seed_match
 from tests.unit.test_agent_planner import FakeLLM
 
 pytestmark = pytest.mark.db
@@ -52,6 +52,7 @@ def test_full_flow_upload_validate_process_report(env):
     assert len(p1["items"]) == 5 and p1["next"]
     p2 = c.get(f"/v1/matches/{mid}/events", params={"limit": 5, **p1["next"]}).json()
     assert {e["event_ref"] for e in p1["items"]}.isdisjoint({e["event_ref"] for e in p2["items"]})
+    assert c.get(f"/v1/matches/{mid}/events", params={"limit": 5, "cursor": p1["next_cursor"]}).json() == p2
     assert c.get(f"/v1/matches/{mid}/metrics", params={"name": "pass_accuracy"}).json()["items"]
     assert c.get(f"/v1/matches/{mid}/clips").json()["items"]
     assert len(c.get(f"/v1/matches/{mid}/tracks").json()["items"]) == 23
@@ -275,8 +276,8 @@ def test_questions_flow_and_access_rules(env, pg):
         store.finish(ready, warned, ans)
     finally:
         agent_db.close()
-    expected = [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric"},
-                {"code": "synthetic_data", "tool": None, "error": None}]
+    expected = [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric", "comparisons": None},
+                {"code": "synthetic_data", "tool": None, "error": None, "comparisons": None}]
     assert c.get(f"/v1/hypotheses/{warned}").json()["warnings"] == expected
     listed = {x["id"]: x["warnings"] for x in c.get(f"/v1/matches/{ready}/hypotheses").json()["items"]}
     assert listed == {hid: [], warned: expected}
@@ -312,3 +313,66 @@ def test_scope_of_one_match_hides_foreign_rows_from_a_guest(env):
     assert visible(guest.scope_for(m2), m1) == 1
     assert visible(Principal("admin").scope_for(m2), m1) == 0
     assert visible(Principal("admin").scope_for(m2), m2) == 1
+
+
+def pages(env, path, limit):
+    out, params = [], {"limit": limit}
+    while True:
+        r = env.client.get(path, params=params)
+        assert r.status_code == 200, r.text
+        assert len(r.json()["items"]) <= limit
+        out += r.json()["items"]
+        if r.json()["next_cursor"] is None:
+            return out
+        params["cursor"] = r.json()["next_cursor"]
+
+
+def test_the_pages_of_events_and_clips_make_the_whole_list(env):
+    """The clips had no second page and no fixed order among those of the same priority."""
+    mid, rid = ready_match(env)
+    with psycopg.connect(env.pg(), autocommit=True) as c:  # many equal ones, and a number a float of python writes differently
+        c.execute("update perception.clip set priority = case when id %% 3 = 0 then 0.1 else 0.7 end where run_id=%s", [rid])
+    for what, key in (("events", "event_ref"), ("clips", "clip_id")):
+        path = f"/v1/matches/{mid}/{what}"
+        whole = env.client.get(path, params={"limit": 500}).json()
+        assert whole["next_cursor"] is None and len(whole["items"]) > 10
+        assert pages(env, path, 3) == whole["items"] and len({x[key] for x in whole["items"]}) == len(whole["items"])
+        assert env.client.get(path, params={"cursor": "%%%"}).json()["code"] == "validation_error"
+    order = [(-x["priority"], x["clip_id"]) for x in whole["items"]]
+    assert order == sorted(order) and len({p for p, _ in order}) == 2
+
+
+def test_a_video_that_fails_in_processing_is_replaced_by_another_one(env, monkeypatch):
+    """The whole way: the first video passes the check, no attempt can convert it, the coach uploads another one."""
+    from af_contracts import RejectCode
+    from af_pipeline.stages.base import UnusableVideo
+
+    def cut_off(ctx):
+        raise UnusableVideo("the video ends at 3000 ms instead of 600000 ms", RejectCode.INCOMPLETE, 3000)
+
+    c, mid = env.client, new_match(env)
+    _, asset = upload_video(env, mid)
+    assert validate_asset(env.eng.db, env.eng.settings, MockProber(), asset) == "ready"
+    first = c.get(f"/v1/matches/{mid}").json()["latest_run_id"]
+    with monkeypatch.context() as m:
+        m.setattr(env.eng.runner.impls["proxy"], "execute", cut_off)
+        assert drive(env.eng, first) == "failed"
+    match = c.get(f"/v1/matches/{mid}").json()
+    assert match["status"] == "rejected" and [v["reject_code"] for v in match["videos"]] == ["incomplete_file"]
+    _, asset = upload_video(env, mid, size=2001)
+    assert c.get(f"/v1/matches/{mid}").json()["status"] == "validating"
+    assert validate_asset(env.eng.db, env.eng.settings, MockProber(), asset) == "ready"
+    match = c.get(f"/v1/matches/{mid}").json()  # the new video starts by itself, although the match has a run already
+    assert match["status"] == "processing" and match["latest_run_id"] != first
+    assert drive(env.eng, match["latest_run_id"]) == "succeeded"
+    assert c.get(f"/v1/matches/{mid}").json()["status"] == "ready"
+
+
+def test_a_failed_run_of_a_rejected_video_says_nothing_about_the_next_one(env):
+    mid = str(seed_match(env.pg))
+    assert drive(env.eng, new_run(env.eng, mid, mock={"fail": {"stage": "proxy", "times": 100}})) == "failed"
+    assert env.client.get(f"/v1/matches/{mid}").json()["status"] == "failed"
+    with psycopg.connect(env.pg(), autocommit=True) as c:
+        c.execute("update core.video_asset set status='rejected', reject_code='incomplete_file' where match_id=%s", [mid])
+        c.execute("insert into core.video_asset (id, match_id, seq_no, s3_key, size_bytes, status) values (gen_random_uuid(),%s,2,'n',1,'ready')", [mid])
+    assert env.client.get(f"/v1/matches/{mid}").json()["status"] == "ready_to_process"

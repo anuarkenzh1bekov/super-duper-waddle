@@ -207,6 +207,12 @@ def test_video_ranges_have_their_own_limit():
 
 
 # ------------------------------------------------------------------ contract
+def test_the_documentation_of_the_api_can_be_switched_off():
+    pages = ("/v1/docs", "/v1/openapi.json", "/redoc", "/docs", "/openapi.json")
+    assert [client(api_docs=True).get(p).status_code for p in pages] == [200, 200, 404, 404, 404]
+    assert [client(api_docs=False).get(p).status_code for p in pages] == [404] * 5
+
+
 def test_every_operation_declares_its_response():
     spec = client().get("/v1/openapi.json").json()
     untyped = []

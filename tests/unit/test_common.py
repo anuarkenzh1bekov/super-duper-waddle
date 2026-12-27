@@ -34,3 +34,24 @@ def test_scope_value():
     assert scope_value([]) == ""
     assert scope_value("*") == "*"
     assert scope_value(["a", "b"]) == "a,b"
+
+
+def test_the_version_of_the_code_follows_its_source_files(tmp_path, monkeypatch):
+    """Every run says what computed it, also when nobody sets AF_PIPELINE_VERSION. Before, all of them said "dev"."""
+    from af_common import runs
+
+    def version(text):
+        (tmp_path / "some_stage" / "a.py").write_bytes(text)
+        runs.source_version.cache_clear()
+        return runs.source_version()
+
+    (tmp_path / "some_stage").mkdir()
+    (tmp_path / "some_stage" / "__init__.py").touch()
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.setattr(runs, "SOURCES", ("some_stage", "a_package_that_is_not_there"))
+    try:
+        one, other = version(b"x = 1\n"), version(b"x = 2\n")
+        assert one.startswith("src-") and one != other
+        assert version(b"x = 1\r\n") == one  # a checkout on Windows is the same code
+    finally:
+        runs.source_version.cache_clear()

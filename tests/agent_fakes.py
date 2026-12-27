@@ -27,6 +27,7 @@ class MemoryBackend:
     is_synthetic: bool = False
     pending: bool = False
     allowed: bool = True
+    comparisons: int = 0
 
     @property
     def synthetic(self) -> bool:
@@ -37,6 +38,9 @@ class MemoryBackend:
 
     def metrics_pending(self) -> bool:
         return self.pending
+
+    def earlier_comparisons(self, args: dict[str, Any]) -> int:
+        return self.comparisons
 
     def events(self) -> list[Event]:
         return list(self.events_)

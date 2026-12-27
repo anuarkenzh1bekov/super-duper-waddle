@@ -163,14 +163,14 @@ def ffprobe_says(monkeypatch, stderr, code="exit 1"):
 def test_ffprobe_network_problem_is_not_the_fault_of_the_file(monkeypatch):
     from botocore.exceptions import EndpointConnectionError
 
-    from af_pipeline.validate import FfprobeProber, ProbeUnavailable
+    from af_pipeline.validate import FfprobeProber, ProbeUnavailable, Unreadable
 
     ffprobe_says(monkeypatch, "[tcp @ 0x5] Connection to tcp://127.0.0.1:9 failed: Connection refused")
     with pytest.raises(ProbeUnavailable, match="does not answer"):
         FfprobeProber(FakeS3(EndpointConnectionError(endpoint_url="http://minio"))).probe({"s3_key": "k"})
     with pytest.raises(ProbeUnavailable, match="could not download"):
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
-    with pytest.raises(ValueError, match="missing in the storage"):
+    with pytest.raises(Unreadable, match="missing in the storage"):
         FfprobeProber(FakeS3(None)).probe({"s3_key": "k"})
 
 
@@ -257,10 +257,10 @@ def test_a_missing_ffprobe_is_not_the_fault_of_the_file(tmp_path, monkeypatch):
 
 def test_ffprobe_opens_only_real_containers(monkeypatch):
     """Checked on the arguments, because this machine may have no ffprobe."""
-    from af_pipeline.validate import FfprobeProber
+    from af_pipeline.validate import FfprobeProber, Unreadable
 
     seen = ffprobe_says(monkeypatch, "[in#0 @ 0x1] Format not on whitelist 'mov,matroska,mpegts,avi'")
-    with pytest.raises(ValueError, match="cannot read the file"):  # a bad file, not a reason to try again
+    with pytest.raises(Unreadable, match="cannot read the file"):  # a bad file, not a reason to try again
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
     formats = seen[0][seen[0].index("-format_whitelist") + 1].split(",")
     assert not {"hls", "dash", "concat", "applehttp", "image2", "sdp"} & set(formats)
@@ -277,7 +277,7 @@ def test_ffprobe_opens_only_real_containers(monkeypatch):
     "</Representation></AdaptationSet></Period></MPD>",
 ], ids=["hls", "concat", "dash"])
 def test_an_uploaded_playlist_cannot_reach_the_internal_network(content_type, body):
-    from af_pipeline.validate import FfprobeProber
+    from af_pipeline.validate import FfprobeProber, Unreadable
 
     inner_hits = []
 
@@ -304,7 +304,7 @@ def test_an_uploaded_playlist_cannot_reach_the_internal_network(content_type, bo
     for srv in (inner, store):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        with pytest.raises(ValueError, match="cannot read the file"):
+        with pytest.raises(Unreadable, match="cannot read the file"):
             FfprobeProber(FakeS3({"size": 1}, address(store) + "/matches/m/video/u.bin?X-Amz-Signature=x"),
                           timeout=20).probe({"s3_key": "k"})
     finally:
@@ -363,12 +363,12 @@ def test_cancel_kills_the_whole_group_not_only_the_child():
 
 def test_ffprobe_gets_none_of_the_secrets_of_the_worker(monkeypatch, tmp_path):
     """The uploaded file is untrusted and ffprobe reads it: it must not be able to read the keys of the worker."""
-    from af_pipeline.validate import FfprobeProber
+    from af_pipeline.validate import FfprobeProber, Unreadable
 
     monkeypatch.setenv("AF_S3_SECRET_KEY", "not-for-ffprobe")
     seen = tmp_path / "env"  # not the text of the error: that is cut, and secrets in it are masked
     ffprobe_says(monkeypatch, "", code=f"env > '{seen}'; exit 1")
-    with pytest.raises(ValueError):
+    with pytest.raises(Unreadable):
         FfprobeProber(FakeS3({"size": 1})).probe({"s3_key": "k"})
     text = seen.read_text()
     assert "PATH=" in text and "AF_S3_SECRET_KEY" not in text and "not-for-ffprobe" not in text

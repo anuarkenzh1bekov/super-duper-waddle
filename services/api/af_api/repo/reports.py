@@ -56,10 +56,14 @@ def metrics_pending(conn: Conn, match_id: UUID) -> bool:
                         [match_id]).fetchone() is not None
 
 
-def clips(conn: Conn, match_id: UUID, *, kind: str | None, limit: int) -> list[Row]:
+def clips(conn: Conn, match_id: UUID, *, kind: str | None, after: tuple[float, int] | None, limit: int) -> list[Row]:
+    """The most important first. ``after``: priority and id of the last clip of the previous page."""
     where, args = _filter(match_id, {"kind": kind})
+    if after is not None:
+        where += " and (priority < %s::real or (priority = %s::real and clip_id > %s))"
+        args += [after[0], after[0], after[1]]
     return conn.execute("select clip_id, kind, t_start_ms, t_end_ms, reason_code, params, priority,"
-                        " event_id from read.clips where " + where + " order by priority desc limit %s",
+                        " event_id from read.clips where " + where + " order by priority desc, clip_id limit %s",
                         [*args, limit]).fetchall()
 
 

@@ -47,9 +47,9 @@ it a view is empty. `'*'` works only for trusted roles, so a mistake in the agen
 adds only questions of its match and answers each of them once (row rights on `agent.hypothesis`).
 
 **Writes that cross schemas** go through functions with `security definer` and a fixed `search_path`: `create_run`,
-`activate_run`, `cancel_run`, `provide_input`, `delete_match`, `withdraw_consent`, `finish_validation`, `cleanup_expired`.
-Rules such as "no run without consent" are inside them, so no service can go around them. Their errors have the codes
-`AF001`..`AF006`, mapped in `af_common/runs.py`.
+`activate_run`, `cancel_run`, `provide_input`, `delete_match`, `withdraw_consent`, `finish_validation`, `reject_video`,
+`cleanup_expired`. Rules such as "no run without consent" are inside them, so no service can go around them. Their errors
+have the codes `AF001`..`AF006`, mapped in `af_common/runs.py`.
 
 **Lock order** is always `core.match`, then `perception.run`, then `perception.stage_run`. The pipeline has no right to change a
 match, so it takes that lock with `core.lock_match`. If Postgres still stops a transaction in favour of another one, the api
@@ -106,16 +106,28 @@ the cache key is made of it, and a stage that reads the result of another one fa
 * **The end of a run** has a transaction of its own: the last stage, the status of the run and the activation of the first run of
   a match are not mixed. If the scheduler dies in between, its next pass finishes the run.
 * **Cache.** Key = stage, version of its code, version of the sport plugin (only for the stages that use it), hashes of the
-  outputs of all its dependencies, the settings it reads, manual input, hash of the files of its model. A hit takes the files of
-  the earlier run, which stay where they are, and writes the database rows again; it needs every file of the manifest. **The
-  version of the code is a number that a person raises.** A change of a stage without it gives old results. A setting that the
-  stage reads without declaring it is an error.
+  outputs of all its dependencies, the settings it reads, manual input, hash of the files of its model. A hit takes the files
+  of the earlier run, which stay where they are, and writes the database rows again; it needs every file of the manifest. If
+  the files cannot be read or their rows cannot be written, the stage is computed again. **The version of the code is a
+  number that a person raises.** A change of a stage without it gives old results. A setting that the stage reads without
+  declaring it is an error. `pipeline_version` of a run is for people only: a hash of the source files that computed it.
 * **Child processes** of stages (ffmpeg) are started by `af_pipeline/process.py`: own process group, killed when the run is
   canceled or the time is over and also when the worker itself is killed, an environment without passwords, signed addresses
   removed from error messages. The folder of a killed worker is removed by the next stage on that worker.
 * **The 720p copy** (`stages/proxy.py`): H.264, at most 30 frames a second at a constant rate, without sound and without the
   metadata of the camera, which may hold the place. It reads the original from the storage by a signed address, and fails when
   the result is clearly shorter than the picture of the original (the sound may be longer).
+* **The check of an upload** (`validate.py`) reads the header and then the last part of the file. The header alone is not
+  enough: a copy that broke off still promises the whole match. If the picture ends more than 5 seconds and 2 % early, the
+  video is rejected with `incomplete_file`; if it ends more than 5 seconds early but within the 2 %, the video is accepted
+  with the warning `video_ends_early` and its real length. An early end counts only when it is seen twice in the same place,
+  because ffprobe takes a lost connection for the end of a file. A file without an index may be too long to look through in a
+  minute; then it is accepted, and the 720p copy, which reads all of it, decides. An error of the check itself is tried three
+  times and then ends with `check_failed`, not with a verdict about the file.
+* **A video that fails later.** When the last attempt of the 720p copy fails because of the file, and the attempt before it
+  found the same (the same end, or a file that cannot be read), the video is rejected in the same transaction, unless some run
+  could be computed from it. The match then takes another video, which starts by itself like the first. After a mix of
+  failures only the run fails, and the video stays.
 * **Large stages** save finished chunks and continue from them after a failure.
 * **The first successful run** of a match becomes active by itself, later ones by hand. The report shows the active run.
 * **Files of old runs.** Files of failed and canceled runs are removed after 30 days. Files of runs that are no longer shown stay
@@ -132,34 +144,36 @@ gone; `/metrics` is on the same port.
 
 ## What people change
 
-* **Corrections** (delete, edit, add an event) never change the detected data. `read.events_effective` merges them, a later one
-  wins per field, reverting removes only its own fields. Metrics computed from events are recalculated by the scheduler within
-  seconds; `pending_recalculation` in the answer says that it has not happened yet. Clips follow the event: deleted with it,
-  moved with it. When another run becomes active, a database function carries the corrections over by type, time and team;
-  those without a match get the status `unmatched` and are listed for the coach. Only a correction of the active run can be
-  reverted; for an older one the answer (409) names its copy in the active run. A correction is checked against the event, the
-  periods and the length of the video.
+* **Corrections** (delete, edit, add an event) never change the detected data. `read.events_effective` merges them, a later
+  one wins per field, reverting removes only its own fields. Metrics computed from events are recalculated by the scheduler
+  within seconds; `pending_recalculation` in the answer says that it has not happened yet. Clips follow the event: deleted
+  with it, moved with it. When another run becomes active, a database function carries the corrections over by type, time and
+  team; those without a match get the status `unmatched` and are listed for the coach. An event the coach added is left out
+  if the new run has found it by itself; the new run is looked at after the other corrections, so a deleted event does not
+  count as found. Only a correction of the active run can be reverted; for an older one the answer (409) names its copy in
+  the active run. A correction is checked against the event, the periods and the length of the video.
 * **Periods** (`PUT /matches/{id}/periods`) replace the detected list as a whole: times and the direction in which team A
   attacks. A period holds its start and not its end. Zones and questions about a half follow them. An event in no period has no
   attacking coordinates and is in no zone; the answer counts such events in `events_outside`.
 * **Calibration**: at least four points, no three on one line, when a run waits for it.
 
-**Repeated requests.** Requests that create something (match, upload, run, correction, share link, question) and the withdrawal of
-a consent take an `Idempotency-Key`: the same key with the same body gets the first answer and does nothing. The token of a share
+**Repeated requests.** Requests that create something (match, consent, upload, run, correction, share link, question) and the
+withdrawal of a consent take an `Idempotency-Key`: the same key with the same body gets the first answer and does nothing. The token of a share
 link is not part of the stored answer; it is computed again from `AF_SHARE_LINK_SECRET` and the id of the link. A question gets
 its id from the key, so it is asked once even when the answer of the agent was lost.
 
-**Lists** that grow (matches, runs, corrections, tracks, questions) take `limit` and `cursor` and answer with `next_cursor`, which
-is null on the last page.
+**Lists** that grow (matches, runs, corrections, events, clips, tracks, questions) take `limit` and `cursor` and answer with
+`next_cursor`, which is null on the last page. The older `after_t_ms`, `after_ref` and `next` of the events still work.
 
 Every change by the admin is written to `core.audit_log` with ids and codes, without names and texts, and kept for 90 days.
 
 ## Consent and deletion
 
 A match needs a consent for filming to be created and to receive a video, and a consent for processing to be processed, asked
-about or shown through a link. A consent for players under 18 needs the consent of their guardians: the api and a constraint of
-the table check it. Records are never edited, the role of the api has no right to. The admin reads them with
-`GET /matches/{id}/consent`.
+about or shown through a link. A consent for players under 18 needs the consent of their guardians: the api and a constraint
+of the table check it. What one record says about players under 18 holds for the match: a later record needs the consent of
+their guardians too. Processing and training count only together with filming, also when they were agreed to later. Records
+are never edited, the role of the api has no right to. The admin reads them with `GET /matches/{id}/consent`.
 
 * **Withdrawal** (`POST /matches/{id}/consent/withdraw`) is a record of its own. Taking back processing or filming cancels
   active runs, refuses new ones and questions, closes all share links and ends the sessions opened by them. An upload that is
@@ -183,9 +197,10 @@ A question is free text. The model is used twice: to write a plan and to put the
      episode. The share stays the ratio of all counts, and the interval is computed on a smaller, effective number of cases.
    * Fewer than 5 episodes in a group, or a 95 % interval wider than 50 points, is `insufficient`. With few episodes the interval
      is wider (quantile of Student instead of the normal one).
-   * A difference of at least 10 points with the whole interval above zero is `confirmed`. If the interval starts below 10 points,
-     the answer says that the effect may be smaller (`effect_may_be_smaller`).
-   * The whole interval below 10 points is `not_confirmed`, anything else `insufficient`.
+   * A difference of at least 10 points (5 for the accuracy of passes, `af_sports/football.py`) with the whole interval above zero
+     is `confirmed`. If the interval starts below the threshold, the answer says that the effect may be smaller
+     (`effect_may_be_smaller`).
+   * The whole interval below the threshold is `not_confirmed`, anything else `insufficient`.
    * The comparison is repeated without low-confidence events, and if the verdict changes, it is `insufficient`.
 4. Code writes the line with the verdict and the numbers in the language of the question (`texts.py`: English, Russian, Kazakh)
    and also words the comparison. The model may add a text about the extra steps, with placeholders instead of numbers. Code
@@ -200,9 +215,17 @@ The thresholds are rules chosen in advance, not values fitted to matches. In a s
 (an effect of 25 points with 60 losses is found in about 46 % of the cases). Episodes are assumed to be independent of each other;
 one match says nothing about another one.
 
+**Many questions about one match.** The rule is for one question. Whoever asks many finds a difference that is only chance:
+in a simulation of 36 comparisons without any effect, 56 % of the matches had at least one `confirmed`. The verdict of a
+question does not change with the number of other questions, or the same question would get different answers. Instead every
+`confirmed` result holds `confirmed_up_to`: with how many comparisons its interval would still be above zero (Bonferroni).
+When the match has had more different ones, the answer says so and has the warning `many_comparisons`; in the simulation 7 %
+of the matches were left with a false `confirmed` without that warning. The agent gets only the number of the earlier
+comparisons, not the questions. Questions that are answered at the same moment do not count each other.
+
 An answer has warnings with a code: `synthetic_data`, `metrics_pending` (stored metrics do not include the last corrections yet),
-`step_failed`. A question after a withdrawal is refused with `consent_required`, also when it was already waiting: the consent is
-read again before every request to the model and before the answer is stored.
+`step_failed`, `many_comparisons`. A question after a withdrawal is refused with `consent_required`, also when it was already
+waiting: the consent is read again before every request to the model and before the answer is stored.
 
 A request that fails for a moment (limit of the vendor, error 5xx, timeout) is repeated once after a second, if at least 5 seconds
 of the question are left. No request starts later than 120 seconds after the question.
@@ -251,7 +274,7 @@ stack and walks through the product with `scripts/smoke.py`.
 |---|---|
 | Computer-vision models, Parquet artifacts, one time base for all stages | Only the 720p copy is real; placeholder stages, JSON; every stage depends only on the graph above |
 | Alembic | Own runner for SQL files with checksums |
-| User interface | Only the api; its documentation is at `/v1/docs` |
+| User interface | Only the api; its documentation is at `/v1/docs` (open to everybody, `AF_API_DOCS=false` switches it off) |
 | Roles of an own migration user | `migrate` connects as the superuser and creates objects as `af_owner` |
 | Export to PDF and CSV, rendered clip files | Clips are time ranges of the video |
 | Corrections of tracks and teams | Only events, periods and calibration |

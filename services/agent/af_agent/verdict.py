@@ -17,6 +17,7 @@ CONFIRMED, NOT_CONFIRMED, INSUFFICIENT = "confirmed", "not_confirmed", "insuffic
 EPS = 1e-9  # a difference of exactly the threshold must not depend on float rounding
 EFFECT_MAY_BE_SMALLER = "effect_may_be_smaller"
 MANY_LOW_CONF = "many_low_confidence_events"
+MAX_COMPARISONS = 1000  # nobody asks more about one match; the search for the number stops here
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,15 @@ class Verdict:
     caveats: tuple[str, ...] = field(default_factory=tuple)
 
 
+def _interval(a: Arm, b: Arm, comparisons: int = 1) -> tuple[float, float, float]:
+    """The difference in percentage points and its 95 % interval. With several ``comparisons`` of the same data the 5 % are shared
+    between them (Bonferroni), so the interval gets wider."""
+    # a small number of clusters makes the interval wider: the t quantile for the degrees of freedom of each group
+    z_a, z_b = (t_quantile(1 - 0.025 / comparisons, arm.clusters - 1) for arm in (a, b))
+    d, lo, hi = newcombe_diff(a.k, a.n, b.k, b.n, z_a, z_b)
+    return d * 100, lo * 100, hi * 100
+
+
 def decide_arms(
     a: Arm, b: Arm, policy: VerdictPolicy = VerdictPolicy(), *, min_effect_pp: float | None = None
 ) -> Verdict:
@@ -77,9 +87,7 @@ def decide_arms(
     eff = policy.min_effect_pp if min_effect_pp is None else min_effect_pp
     if a.clusters < policy.n_min or b.clusters < policy.n_min:
         return Verdict(INSUFFICIENT, "few_episodes", 0.0, -100.0, 100.0, policy.version)
-    # a small number of clusters makes the interval wider: the t quantile for the degrees of freedom of each group
-    z_a, z_b = t_quantile(0.975, a.clusters - 1), t_quantile(0.975, b.clusters - 1)
-    d, lo, hi = (x * 100 for x in newcombe_diff(a.k, a.n, b.k, b.n, z_a, z_b))
+    d, lo, hi = _interval(a, b)
 
     def v(label: str, reason: str, *caveats: str) -> Verdict:
         return Verdict(label, reason, d, lo, hi, policy.version, caveats)
@@ -92,6 +100,21 @@ def decide_arms(
     if hi < eff - EPS:
         return v(NOT_CONFIRMED, "effect_below_threshold")
     return v(INSUFFICIENT, "inconclusive")
+
+
+def most_comparisons(arms: Sequence[tuple[Arm, Arm]]) -> int:
+    """How many comparisons may be made about the match with the difference of this confirmed one still not explained by chance.
+    A verdict is given for one question. Who asks twenty about one match finds a difference that is not there much more often
+    than the 5 % of one interval, so the answer says when there were more comparisons than this (see planner). ``arms``: every
+    pair the verdict depends on."""
+    def holds(n: int) -> bool:
+        return all(_interval(a, b, n)[1] > EPS for a, b in arms)
+
+    known, too_many = 1, MAX_COMPARISONS + 1
+    while too_many - known > 1:
+        middle = (known + too_many) // 2
+        known, too_many = (middle, too_many) if holds(middle) else (known, middle)
+    return known
 
 
 def with_sensitivity(full: Verdict, without_low_conf: Verdict) -> Verdict:

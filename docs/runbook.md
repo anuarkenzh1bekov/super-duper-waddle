@@ -32,6 +32,16 @@ storage user of their own, which cannot delete a video) and `AF_SHARE_LINK_SECRE
 stages behind `track` are computed again in the next run of a match, because their cache keys hold more inputs now. A report that
 is shown does not change by itself. If the players of a run looked wrong (events of players who are not in the line-up), start a new run.
 
+**The version with migration 0014** changes which consents count: processing and training need a consent for filming that was
+not taken back. A match without it starts no run, answers no question and opens no share link until a new consent is
+recorded; the admin still sees its report. That happens when filming was taken back and only processing was agreed to again. This
+shows all matches without a valid consent for filming:
+
+```sql
+select m.id, m.title from core.match m
+where core.consent_scope(m.id) = '{}' and exists (select 1 from core.consent_record c where c.match_id = m.id);
+```
+
 After the update to 0012 look once for old consents of players under 18 without the consent of their guardians:
 `select * from core.consent_record where has_minors and not guardian_consent;`. New ones are refused, old ones were left as they are.
 
@@ -151,6 +161,9 @@ order by r.created_at desc, s.stage;
 * `pending` with a time in `retry_at`: the last attempt failed and the next one starts then. `first_outage_at` (or `outage_since` in `error`, before a stage has started) means that the database or the storage has not answered since then. Such attempts are counted in `outages` and not in `failures`; after 30 minutes of that the run fails.
 * Failed because of the time: the limit is 2 hours for a stage. Give a longer one to a single stage with `AF_STAGE_TIMEOUTS={"detect": 21600}` in `.env` and run `docker compose up -d scheduler worker-cpu worker-gpu`.
 * `failed` after three attempts: read `error`, fix the cause, then start a new run. Finished stages are reused from the cache.
+* `rejected` instead of a run that failed: the file itself was the reason (`reject_code` of the video: `incomplete_file`,
+  `unreadable_media`). Upload another one, it starts by itself. `check_failed` is different: the check broke three times and
+  the file may be good; the reason is in the log of `worker-cpu`. Fix it and upload the video again.
 * Cancel a run: `select perception.cancel_run('<run uuid>');`
 
 ## The disk is getting full
@@ -191,7 +204,8 @@ tells whether a model is configured. A failed question keeps its reason in `erro
 `deadline`. The log of the agent has the explanation of the provider; find it by `hypothesis_id`.
 
 An answer with the warning `synthetic_data` is about data of the placeholder stages; `metrics_pending` means that the last
-corrections are not in the stored metrics yet: ask again in a minute.
+corrections are not in the stored metrics yet: ask again in a minute; `many_comparisons` means that so many
+comparisons were asked for in this match that the confirmed difference may be chance.
 
 The answer `agent_busy` (503) means that `AF_AGENT_MAX_QUESTIONS` questions (4 by default) are being answered already.
 

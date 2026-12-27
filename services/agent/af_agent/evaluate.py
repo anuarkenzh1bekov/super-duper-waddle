@@ -57,7 +57,7 @@ def _numbers(text: str) -> set[str]:
 
 def _invented(ans: Answer, our_side: str | None) -> set[str]:
     """Numbers of the text that are neither in the results nor in what the code wrote about them."""
-    known: set[str] = set()
+    known = _numbers(json.dumps(ans.warnings))
     for r in ans.results.values():
         known |= {n for p in value_paths(r["data"]) for n in _numbers(show(r, p))}
         known |= _numbers(json.dumps(r["args"]))

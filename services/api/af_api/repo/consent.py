@@ -13,6 +13,12 @@ def add(conn: Conn, match_id: UUID, *, terms_version: str, scope: list[str], acc
                  [match_id, terms_version, scope, accepted_by, guardian_consent, has_minors, note])
 
 
+def names_minors(conn: Conn, match_id: UUID) -> bool:
+    """Whether any consent of the match says that players are under 18. They are, whatever a later record leaves out."""
+    return conn.execute("select 1 from core.consent_record where match_id=%s and has_minors limit 1",
+                        [match_id]).fetchone() is not None
+
+
 def valid_scope(conn: Conn, match_id: UUID) -> list[str]:
     """What the recorded consents allow now, without those that were taken back."""
     return one(conn.execute("select core.consent_scope(%s) as s", [match_id]))["s"]

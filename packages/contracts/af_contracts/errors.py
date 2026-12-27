@@ -29,9 +29,12 @@ class ErrorCode(StrEnum):
     INTERNAL = "internal_error"
 
 
-# Reasons a video is rejected during validation (video_asset.reject_code)
+# Reasons a video is rejected (video_asset.reject_code): by the check after the upload, or later by a stage that found out that
+# the file is of no use. Either way the match takes another video.
 class RejectCode(StrEnum):
     UNREADABLE = "unreadable_media"
+    INCOMPLETE = "incomplete_file"  # the header promises more video than the file has: the recording or the copy broke off
+    CHECK_FAILED = "check_failed"  # the check itself broke, several times: the reason is in the logs, the file may be good
     NO_VIDEO_STREAM = "no_video_stream"
     TOO_LONG = "too_long"
     TOO_SHORT = "too_short"
@@ -44,5 +47,6 @@ class WarningCode(StrEnum):
     LOW_RESOLUTION = "low_resolution"
     VARIABLE_FRAME_RATE = "variable_frame_rate"
     LOW_FPS = "low_fps"
+    ENDS_EARLY = "video_ends_early"  # a few seconds at the end are missing: params.missing_ms
     CALIBRATION_MANUAL = "calibration_manual"
     LOW_BALL_COVERAGE = "low_ball_coverage"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import math
 import uuid
 from typing import Any
 
@@ -24,6 +25,12 @@ def _parts(cursor: str) -> list[str]:
     return base64.urlsafe_b64decode(cursor.encode("ascii")).decode().split("|")
 
 
+def _number(text: str) -> int:
+    if not 0 <= (n := int(text)) < 2**63:
+        raise ValueError("does not fit into the database")
+    return n
+
+
 def after_time(cursor: str | None) -> tuple[dt.datetime, uuid.UUID] | None:
     """The place in a list that is ordered by time and id."""
     if not cursor:
@@ -35,14 +42,36 @@ def after_time(cursor: str | None) -> tuple[dt.datetime, uuid.UUID] | None:
         raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
 
 
+def after_moment(cursor: str | None) -> tuple[int, str] | None:
+    """The place in a list that is ordered by the time in the match and a reference."""
+    if not cursor:
+        return None
+    try:
+        t_ms, ref = _parts(cursor)
+        return _number(t_ms), ref
+    except ValueError as e:
+        raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
+
+
+def after_priority(cursor: str | None) -> tuple[float, int] | None:
+    """The place in a list that is ordered by priority, the highest first, and a number."""
+    if not cursor:
+        return None
+    try:
+        priority, n = _parts(cursor)
+        if not math.isfinite(float(priority)):
+            raise ValueError("not a priority")
+        return float(priority), _number(n)
+    except ValueError as e:
+        raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
+
+
 def after_number(cursor: str | None) -> int | None:
     """The place in a list that is ordered by a number."""
     if not cursor:
         return None
     try:
-        (n,) = map(int, _parts(cursor))
+        (n,) = _parts(cursor)
+        return _number(n)
     except ValueError as e:
         raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"}) from e
-    if not 0 <= n < 2**63:
-        raise ApiError(ErrorCode.VALIDATION, {"field": "cursor"})
-    return n

@@ -447,3 +447,53 @@ def test_a_count_with_a_field_is_not_called_a_mean():
     count, mean = (box.aggregate(EventFilter(types=["shot"]), op=op, field="confidence") for op in ("count", "mean"))
     assert "mean of" not in plain_results({"r": count.as_dict()}, "A")
     assert "mean of" in plain_results({"r": mean.as_dict()}, "A")
+
+
+@pytest.mark.parametrize("template", [
+    "Our shots: {{ours:$.data.n}}, {{theirs:$.data.n}}.", "Team A had {{ours:$.data.n}} and {{theirs:$.data.n}} shots.",
+    "Наши удары: {{ours:$.data.n}} и {{theirs:$.data.n}}.",
+])
+def test_one_right_number_does_not_excuse_a_number_of_the_other_team(template):
+    """Before, a sentence about our team passed when at least one of its numbers was ours."""
+    results = {"ours": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}},
+               "theirs": {"tool": "aggregate", "args": {"flt": {"team_side": "B"}}, "data": {"n": 7}}}
+    with pytest.raises(VerifyError) as e:
+        render(template, results, from_model=True, our_side="A")
+    assert e.value.code == "wrong_team"
+    both = "We had {{ours:$.data.n}} shots. They had {{theirs:$.data.n}}."
+    assert "40" in render(both, results, from_model=True, our_side="A")
+
+
+@pytest.mark.parametrize("template, our_side", [
+    ("Наши удары: {{ours:$.data.n}}, их {{theirs:$.data.n}}.", "A"), ("Наши удары — {{ours:$.data.n}}, их — {{theirs:$.data.n}}.", "A"),
+    ("Мы сделали {{ours:$.data.n}} ударов, гости {{theirs:$.data.n}}.", "A"),
+    ("Мы сделали {{ours:$.data.n}} ударов, вторая команда {{theirs:$.data.n}}.", "A"),
+    ("Команды A и B нанесли {{ours:$.data.n}} и {{theirs:$.data.n}} ударов.", "A"),
+    ("Біз {{ours:$.data.n}} соққы жасадық, басқа команда {{theirs:$.data.n}}.", "A"),
+    ("We had {{ours:$.data.n}} shots, the other side {{theirs:$.data.n}}.", "A"),
+    ("Our team had {{ours:$.data.n}} shots, and the visitors {{theirs:$.data.n}}.", "A"),
+    ("We had {{ours:$.data.n}} and allowed them {{theirs:$.data.n}}.", "A"),
+    ("Team A and B had {{ours:$.data.n}} and {{theirs:$.data.n}} shots.", None),
+    ("Team A had {{ours:$.data.n}}, the opponent {{theirs:$.data.n}}.", None),
+    ("Team A had {{ours:$.data.n}} shots, its opponent {{theirs:$.data.n}}.", "B"),
+])
+def test_a_sentence_about_both_teams_may_have_the_numbers_of_both(template, our_side):
+    results = {"ours": {"tool": "aggregate", "args": {"flt": {"team_side": "A"}}, "data": {"n": 40}},
+               "theirs": {"tool": "aggregate", "args": {"flt": {"team_side": "B"}}, "data": {"n": 7}}}
+    text_ = render(template, results, from_model=True, our_side=our_side)
+    assert "40" in text_ and "7" in text_
+
+
+@pytest.mark.parametrize("template, fine", [
+    ("Our shots: {{all:$.data.n}}.", False), ("Наши удары: {{all:$.data.n}}.", False), ("Team B had {{all:$.data.n}} shots.", False),
+    ("In our match there were {{all:$.data.n}} shots.", True), ("В нашем матче было {{all:$.data.n}} ударов.", True),
+    ("Shots: {{all:$.data.n}}.", True), ("We and the opponent had {{all:$.data.n}} shots.", True),
+])
+def test_the_number_of_the_whole_match_is_not_the_number_of_a_team(template, fine):
+    results = {"all": {"tool": "aggregate", "args": {"flt": {"types": ["shot"]}}, "data": {"n": 47}}}
+    if fine:
+        assert "47" in render(template, results, from_model=True, our_side="A")
+        return
+    with pytest.raises(VerifyError) as e:
+        render(template, results, from_model=True, our_side="A")
+    assert e.value.code == "wrong_team"

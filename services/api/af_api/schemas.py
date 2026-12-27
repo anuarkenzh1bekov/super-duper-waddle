@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from af_contracts import AnswerWarning
 
@@ -266,9 +266,9 @@ class EventCursor(BaseModel):
     after_ref: str
 
 
-class EventPage(BaseModel):
+class EventPage(Page):
     items: list[Event]
-    next: EventCursor | None
+    next: EventCursor | None = Field(deprecated=True, description="use next_cursor")
 
 
 class Metric(BaseModel):
@@ -301,7 +301,7 @@ class Clip(BaseModel):
     event_id: int | None
 
 
-class ClipList(BaseModel):
+class ClipList(Page):
     items: list[Clip]
 
 

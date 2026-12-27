@@ -25,6 +25,7 @@ x-common-env: &common-env
   AF_REDIS_URL: redis://:${AF_REDIS_PASSWORD:?run python scripts/make_env.py --add-missing}@redis:6379/0
   AF_S3_ENDPOINT_URL: http://minio:9000
   AF_S3_BUCKET: actionflow
+  AF_PIPELINE_VERSION: ${AF_PIPELINE_VERSION:-}  # the api and the workers both start runs
 
 x-started: &started
   migrate: {condition: service_completed_successfully}
@@ -169,6 +170,7 @@ services:
       AF_FRONTEND_URL: ${AF_FRONTEND_URL:-http://localhost:5173}
       AF_CORS_ORIGINS: '["${AF_FRONTEND_URL:-http://localhost:5173}"]'
       AF_COOKIE_SECURE: ${AF_COOKIE_SECURE:-true}
+      AF_API_DOCS: ${AF_API_DOCS:-true}
       AF_TRUSTED_PROXY: caddy  # its X-Forwarded-For is believed, that of other containers is not
       AF_SHARE_LINK_SECRET: ${AF_SHARE_LINK_SECRET:-}  # empty: links work, a repeated request for one is refused
       AF_ALLOW_FAILURE_INJECTION: ${AF_ALLOW_FAILURE_INJECTION:-false}
@@ -198,7 +200,6 @@ services:
       AF_ARTIFACT_ROOT: s3
       AF_MOCK_STAGES: "true"  # there are no models yet
       AF_VIDEO_PROBE: ${AF_VIDEO_PROBE:-ffprobe}
-      AF_PIPELINE_VERSION: ${AF_PIPELINE_VERSION:-dev}
       AF_DB_STATEMENT_TIMEOUT_SECONDS: "300"
       AF_DB_LOCK_TIMEOUT_SECONDS: "20"  # below the heartbeat timeout (60 s): a lock wait must not look like a dead worker
       AF_STAGE_TIMEOUTS: ${AF_STAGE_TIMEOUTS:-{}}  # JSON, e.g. {"detect": 21600}; empty = the default for every stage

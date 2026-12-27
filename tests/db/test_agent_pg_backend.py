@@ -238,3 +238,23 @@ def test_a_closed_question_stays_closed_in_the_database(setup, pg):
     with psycopg.connect(pg(), autocommit=True) as c:
         status, text = c.execute("select status, answer_text from agent.hypothesis where id=%s", [hid]).fetchone()
     assert status == "failed" and text is None
+
+
+def test_the_comparisons_of_a_match_are_counted_once_each(setup, pg):
+    _, mid, agent_db = setup
+    store, be = PgStore(agent_db), PgBackend(agent_db, mid)
+
+    def compare(n, **kw):
+        result = {"tool": "compare_cohorts", "args": {"group": {"n": n}, "baseline": {}}, "data": {"reason": "inconclusive"}} | kw
+        hid = store.create(str(mid), "q", None)
+        assert store.finish(str(mid), hid, Answer(status="answered", text="t", results={f"r{n}": result}))
+
+    assert be.earlier_comparisons({}) == 0
+    for n in (1, 2, 2, 3):
+        compare(n)
+    compare(4, data={"reason": "few_episodes"})  # nothing was compared
+    compare(5, tool="aggregate")
+    store.create(str(mid), "not answered yet", None)
+    assert be.earlier_comparisons({"group": {"n": 9}, "baseline": {}}) == 3
+    assert be.earlier_comparisons({"group": {"n": 2}, "baseline": {}}) == 2  # this question again is not another one
+    assert PgBackend(agent_db, seed_match(pg)).earlier_comparisons({}) == 0

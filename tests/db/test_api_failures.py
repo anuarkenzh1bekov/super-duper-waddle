@@ -157,8 +157,41 @@ def test_minors_need_the_consent_of_a_guardian(env):
 def test_processing_starts_only_after_its_consent(env, pg):
     mid = str(seed_match(pg, consent=False))
     assert env.client.post(f"/v1/matches/{mid}/runs", json={}).json()["code"] == "consent_required"
-    assert env.client.post(f"/v1/matches/{mid}/consent", json=consent(("processing",))).status_code == 201
+    r = env.client.post(f"/v1/matches/{mid}/consent", json=consent(("processing",)))  # a video nobody may film
+    assert r.status_code == 422 and r.json()["params"] == {"scope": "filming"}
+    assert env.client.post(f"/v1/matches/{mid}/consent", json=consent()).json() == {"scope": ["filming", "processing"]}
     assert env.client.post(f"/v1/matches/{mid}/runs", json={}).status_code == 202
+
+
+def test_processing_does_not_come_back_without_filming(env):
+    mid = env.new_match_id()
+    url = f"/v1/matches/{mid}/consent"
+    withdrawn = env.client.post(f"{url}/withdraw", json={"scope": ["filming"], "requested_by": "Parent"})
+    assert withdrawn.status_code == 200 and withdrawn.json()["scope"] == []
+    r = env.client.post(url, json=consent(("processing",)))
+    assert r.json()["code"] == "consent_required" and r.json()["params"] == {"scope": "filming"}
+    with psycopg.connect(env.pg("api_rw"), autocommit=True) as c:  # even if such a record gets into the database
+        c.execute("insert into core.consent_record (match_id, terms_version, scope, accepted_by) values (%s,'v1','{processing}','x')", [mid])
+        assert c.execute("select core.consent_scope(%s)", [mid]).fetchone()[0] == []
+    assert env.client.post(f"/v1/matches/{mid}/runs", json={}).json()["code"] == "consent_required"
+
+
+def test_what_was_said_about_minors_is_not_forgotten_by_a_later_consent(env):
+    mid = env.client.post("/v1/matches", json={"title": "U12", "sport": "football", "consent": {
+        **consent(("filming",)), "has_minors": True}}).json()["id"]
+    later = {**consent(("processing",)), "guardian_consent": False}  # says nothing about minors
+    r = env.client.post(f"/v1/matches/{mid}/consent", json=later)
+    assert r.json()["code"] == "consent_required" and r.json()["params"] == {"scope": "guardian"}
+    assert env.client.post(f"/v1/matches/{mid}/consent", json={**later, "guardian_consent": True}).status_code == 201
+
+
+def test_a_repeated_consent_is_recorded_once(env):
+    mid = env.new_match_id()
+    first, second = (env.client.post(f"/v1/matches/{mid}/consent", json=consent(("training",)), headers={"idempotency-key": "c-1"})
+                     for _ in range(2))
+    assert (first.status_code, first.json()) == (second.status_code, second.json()) == (201, {"scope": ["filming", "processing", "training"]})
+    with psycopg.connect(env.pg(), autocommit=True) as c:
+        assert c.execute("select count(*) from core.consent_record where match_id=%s", [mid]).fetchone()[0] == 2  # one of the seed
 
 
 # ------------------------------------------------------------------ event stream

@@ -153,7 +153,7 @@ def test_a_failed_extra_step_does_not_throw_away_the_verdict():
     plan = json.loads(plan_json()) | {"steps": [{"tool": "get_metric", "name": "nope"}, SHOTS]}
     ans = Agent(FakeLLM(json.dumps(plan), "Done.")).ask("q", make())
     assert ans.status == "answered" and ans.verdict == "confirmed"
-    assert ans.warnings == [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric"}]
+    assert ans.warnings == [{"code": "step_failed", "tool": "get_metric", "error": "unknown_metric", "comparisons": None}]
 
 
 def test_wording_model_sees_only_the_extra_steps_not_the_two_groups():
@@ -195,3 +195,46 @@ def test_no_model_call_is_started_after_the_deadline():
 def test_reason_of_an_outage_is_reported():
     ans = Agent(FakeLLM(LLMError("rate_limited"), LLMError("rate_limited")), pause_s=0).ask("q", make())
     assert ans.error == {"code": "llm_unavailable", "reason": "rate_limited"}
+
+
+def test_a_share_without_groups_is_repaired_into_a_rate():
+    wrong = steps_json({"tool": "aggregate", "op": "share", "flt": {"types": ["shot"]}})
+    llm = FakeLLM(wrong, steps_json({"tool": "rate", "spec": {"trigger": {"types": ["shot"]}, "outcome_is": "success"}}),
+                  "That is the share.")
+    ans = Agent(llm).ask("What share of the shots was on target?", make())
+    assert ans.status == "answered" and "aggregate" not in {r["tool"] for r in ans.results.values()}
+    assert "use the tool rate" in llm.prompts[1][1]
+
+
+def test_a_wrong_extra_share_does_not_cost_the_verdict():
+    share = {"tool": "aggregate", "op": "share", "flt": {"types": ["shot"]}}
+    ans = Agent(FakeLLM(plan_json(steps=[share]))).ask("q", make())
+    assert (ans.status, ans.verdict) == ("answered", "confirmed") and "100.0%" not in ans.text
+    assert [(w["code"], w["error"]) for w in ans.warnings] == [("step_failed", "bad_aggregate")]
+
+
+@pytest.mark.parametrize("question, words", [("q", "one of 1000 comparisons"), ("Чаще ли мы пропускаем удары?", "одно из 1000 сравнений")])
+def test_a_confirmed_answer_says_when_it_is_one_of_too_many(question, words):
+    """Twenty questions about one match find a difference that is not there. The verdict of a question stays what it was, so the
+    same question gets the same verdict, but the answer says what it is worth."""
+    def ask(earlier):
+        data = make()
+        data.events_ = [e for e in data.events_ if e.ref not in {f"s:{i}" for i in range(20, 40)}]  # 20 of 40 against 10 of 40
+        data.comparisons = earlier
+        return Agent(FakeLLM(plan_json())).ask(question, data)
+
+    first = ask(0)
+    limit = next(r["data"]["confirmed_up_to"] for r in first.results.values() if r["tool"] == "compare_cohorts")
+    assert 1 <= limit < 1000 and first.warnings == [] and "1000" not in first.text
+    assert ask(limit - 1).warnings == []
+    assert ask(limit).warnings == [
+        {"code": "many_comparisons", "tool": None, "error": None, "comparisons": limit + 1}]
+    many = ask(999)
+    assert words in many.text and (many.verdict, many.results) == (first.verdict, first.results)
+
+
+def test_an_answer_that_confirms_nothing_does_not_count_the_comparisons():
+    data = make()
+    data.comparisons = 999
+    ans = Agent(FakeLLM(plan_json(group=spec("B").model_dump(), baseline=spec("A").model_dump()))).ask("q", data)
+    assert ans.verdict != "confirmed" and ans.warnings == []

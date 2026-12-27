@@ -99,13 +99,26 @@ def create_match(body: MatchIn, request: Request, p: Principal = Depends(admin_o
 
 @router.post("/matches/{match_id}/consent", status_code=201, response_model=schemas.ConsentOut)
 def add_consent(match_id: uuid.UUID, body: ConsentIn, request: Request, p: Principal = Depends(admin_only)):
-    """Record a later consent, for example for processing. Earlier records stay as history."""
+    """Record a later consent, for example for processing. Earlier records stay as history, and what they say about the players
+    stays true: when one of them names players under 18, a later consent needs their guardians as well. A consent that would
+    change nothing is refused: processing and training need the consent for filming."""
     _check_guardian(body)
     with request.app.state.db.tx() as conn:
+        matches.lock_for_write(conn, match_id)  # another consent or a withdrawal is either seen here or waits
         get_match_or_404(conn, p, match_id)
-        consent.add(conn, match_id, **body.model_dump())
-        audit.record(conn, p.subject, "consent.add", match_id, scope=body.scope)
-        return {"scope": consent.valid_scope(conn, match_id)}
+
+        def do():
+            if not body.guardian_consent and consent.names_minors(conn, match_id):
+                raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "guardian"})
+            consent.add(conn, match_id, **body.model_dump())
+            scope = consent.valid_scope(conn, match_id)
+            if not set(body.scope) <= set(scope):
+                raise ApiError(ErrorCode.CONSENT_REQUIRED, {"scope": "filming"})
+            audit.record(conn, p.subject, "consent.add", match_id, scope=body.scope)
+            return 201, {"scope": scope}
+
+        _, resp = run_idempotent(request, conn, p, f"POST /matches/{match_id}/consent", body.model_dump(), do)
+    return resp
 
 
 @router.post("/matches/{match_id}/consent/withdraw", response_model=schemas.ConsentWithdrawn)

@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = True
     cookie_samesite: Literal["lax", "strict", "none"] = "strict"
     frontend_url: str = "http://localhost:5173"
+    api_docs: bool = True  # /v1/docs and /v1/openapi.json, open to everybody
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
     # --- Upload and validation limits ---
@@ -81,7 +82,7 @@ class Settings(BaseSettings):
     video_probe: Literal["ffprobe", "mock"] = "ffprobe"  # "mock" accepts any file as a normal 1080p video
     allow_failure_injection: bool = False  # lets the api accept overrides.mock.fail (tests and demos only)
 
-    pipeline_version: str = "dev"
+    pipeline_version: str = ""  # stored with every run; empty = a hash of the source files, see af_common/runs.py
     pipeline_metrics_port: int = 9101  # scheduler exposes Prometheus metrics here; 0 disables
 
     # --- rate limits (in memory, per api process) ---

@@ -13,7 +13,7 @@ from af_agent import verdict as V
 from af_agent.model import CohortSpec, Event, EventFilter, Period, Predicate
 from af_agent.stats import newcombe_diff
 from af_agent.toolbox import ToolBox
-from af_agent.verdict import Arm, arm_of, decide_arms
+from af_agent.verdict import Arm, arm_of, decide_arms, most_comparisons
 from tests.agent_fakes import MemoryBackend, decide_proportions
 
 FOREVER = [Period(1, 0, 10**9)]
@@ -274,3 +274,32 @@ def test_unequal_bursts_with_12_to_15_episodes_keep_false_confirmations_low():
     )
     print(f"unequal bursts (12 to 15 episodes), no effect: false confirmed {random_hits / 150:.3f}")
     assert random_hits / 150 <= 0.04
+
+
+def test_more_comparisons_ask_for_a_stronger_effect():
+    def arm(k, n=60):
+        return arm_of([(1, 1)] * k + [(1, 0)] * (n - k))
+
+    pairs = {k: (arm(k), arm(10)) for k in (22, 28, 40)}
+    assert all(decide_arms(*p, min_effect_pp=10.0).label == "confirmed" for p in pairs.values())
+    weak, middle, strong = (most_comparisons([p]) for p in pairs.values())
+    assert 1 <= weak < 10 < middle < strong == V.MAX_COMPARISONS
+    assert most_comparisons([pairs[40], pairs[22]]) == weak  # the weakest pair decides
+    assert decide_arms(*pairs[22], min_effect_pp=10.0).ci_low_pp == pytest.approx(V._interval(*pairs[22], 1)[1])
+
+
+def test_many_questions_about_a_match_without_an_effect_seldom_leave_a_confirmed_one_without_a_warning():
+    """36 different comparisons of one match, one after another, and no effect in any of them (the numbers in architecture.md)."""
+    def arm(rng, p):
+        return arm_of([(1, int(rng.random() < p)) for _ in range(rng.randint(20, 80))])
+
+    matches, confirmed, unwarned = 200, 0, 0
+    for seed in range(matches):
+        rng, found = random.Random(seed), []
+        for asked in range(1, 37):
+            p = rng.uniform(0.2, 0.6)
+            pair = arm(rng, p), arm(rng, p)
+            if decide_arms(*pair, min_effect_pp=10.0).label == "confirmed":
+                found.append(asked <= most_comparisons([pair]))
+        confirmed, unwarned = confirmed + bool(found), unwarned + any(found)
+    assert confirmed / matches > 0.4 and unwarned / matches < 0.12

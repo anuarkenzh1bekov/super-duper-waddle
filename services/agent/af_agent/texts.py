@@ -58,6 +58,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "unit_pp": "pp",
         "unit_m": "m",
         "unit_m2": "m2",
+        "many_comparisons": "This is one of {n} comparisons made about this match. With that many, a difference like this one "
+        "can appear by chance: take it as a hint and check it in another match.",
         "counts_all_episodes": "These numbers count every episode, also the ones left out of the comparison.",
         "mean_of": "mean of: {field}",
         "tool_aggregate": "Events",
@@ -149,6 +151,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "unit_pp": "пп",
         "unit_m": "м",
         "unit_m2": "м²",
+        "many_comparisons": "Это одно из {n} сравнений по этому матчу. При таком их числе подобная разница может появиться "
+        "случайно: считайте её подсказкой и проверьте на другом матче.",
         "counts_all_episodes": "В этих числах учтены все эпизоды, в том числе не вошедшие в сравнение.",
         "mean_of": "среднее: {field}",
         "tool_aggregate": "События",
@@ -240,6 +244,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "unit_pp": "пп",
         "unit_m": "м",
         "unit_m2": "м²",
+        "many_comparisons": "Бұл — осы матч бойынша жасалған {n} салыстырудың бірі. Салыстыру көп болғанда мұндай айырма "
+        "кездейсоқ шығуы мүмкін: оны болжам деп қабылдап, басқа матчта тексеріңіз.",
         "counts_all_episodes": "Бұл сандарда барлық эпизод есептелген, салыстыруға кірмегендері де бар.",
         "mean_of": "орташа: {field}",
         "tool_aggregate": "Оқиғалар",
