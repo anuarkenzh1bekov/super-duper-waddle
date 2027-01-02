@@ -1,5 +1,7 @@
 # ActionFlow backend
 
+ActionFlow is the code name of the project.
+
 Platform for analyzing matches from single-camera video (football, volleyball).
 
 What works: accounts of one admin and share links, video upload, the processing engine with progress events, the report,
